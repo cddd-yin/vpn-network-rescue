@@ -1,0 +1,7 @@
+# Local logs & temporary files
+.logs/
+*.log
+*.tmp
+*.bak
+Thumbs.db
+Desktop.ini

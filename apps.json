@@ -1,0 +1,35 @@
+[
+    {
+        "Id":  "antigravity",
+        "Name":  "Antigravity",
+        "Enabled":  true,
+        "ProcessNames":  [
+                             "Antigravity",
+                             "language_server"
+                         ],
+        "PathPrefixes":  [
+                             "%LOCALAPPDATA%\\Programs\\antigravity\\"
+                         ],
+        "HostRegex":  "(?:[a-z0-9-]+-)?cloudcode-pa\\.googleapis\\.com$",
+        "ProbeMethod":  "POST",
+        "ProbeUrl":  "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+        "ProbeBody":  "{}"
+    },
+    {
+        "Id":  "codex",
+        "Name":  "Codex (ChatGPT)",
+        "Enabled":  true,
+        "ProcessNames":  [
+                             "ChatGPT",
+                             "codex",
+                             "codex-computer-use-swift"
+                         ],
+        "PathPrefixes":  [
+                             "%ProgramFiles%\\WindowsApps\\OpenAI.Codex_"
+                         ],
+        "HostRegex":  "(?:^|\\.)(?:chatgpt\\.com|openai\\.com)$",
+        "ProbeMethod":  "GET",
+        "ProbeUrl":  "https://chatgpt.com/backend-api/me",
+        "ProbeBody":  ""
+    }
+]
