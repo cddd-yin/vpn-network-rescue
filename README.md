@@ -1,27 +1,27 @@
-# VPN 网络急救台 (VPN Network Rescue Console)
+# AI 网络急救 (VPN Network Rescue)
 
-面向 **Clash Verge Rev / Mihomo**（Windows Named Pipe 控制接口）的桌面级隧道切换、软件级流量识别与连通急救工具。零第三方运行时依赖（原生 PowerShell + WPF 暗色信号仪表盘），双击即用，同时提供完整命令行 JSON 接口。
+面向 **Clash Verge Rev / Mihomo** 的极简傻瓜式网络急救与软件代理守护工具。原生 PowerShell + 无边框圆角卡片式 WPF 界面，零第三方依赖，**打开即自动体检、遇障只需点一个按钮**。
 
 ![界面预览](界面预览.png)
 
-## 核心特性
+## 为什么足够傻瓜好用
 
-- **暗色信号仪表盘（WPF + Win11 原生沉浸暗色标题栏）**：实时监控系统代理端口、TUN 状态与全组/纳管活跃隧道数。
-- **任意需 VPN 软件导入与三层自动识别**：
-  - 支持点击「**+ 导入软件**」或直接将桌面 `.lnk` 快捷方式（含微软商店 UWP 应用如 `ChatGPT.lnk`、脚本包装启动器）或 `.exe` **拖入窗口**；
-  - 支持点击「**扫描识别**」一键发现当前正在走 Clash 代理的本机活跃进程与桌面常见工具；
-  - 内置 19 类常用开发与 AI 工具指纹库（Antigravity、Codex/ChatGPT、Claude、OpenCode、ZCode、VS Code、Cursor、Windsurf、GitHub/Git、ComfyUI、Edge/Chrome/Firefox、Discord、Telegram、Steam 等），并对未知软件支持**实时抓包提取外网域名**；
-  - 持久化存储于 `apps.json`，路径自动折叠为 `%LOCALAPPDATA%` / `%ProgramFiles%` 便携变量，跨机器无个人路径泄漏。
-- **五维实时流量矩阵**：实时显示每款软件的运行进程数、`走代理 X 条` / `仅直连 !`（漏代理告警）、HTTP/TLS 探测状态与当前真实通信域名。
-- **Mihomo 全组并发测速 & 一键智能选优**：
-  - 调用 `/group/{组名}/delay` 在 3~4 秒内并发测完所有节点真实延迟；
-  - 「**⚡ 智能选优**」按延迟从低到高自动验证非受限地区节点，找到第一个**所有勾选软件均通过 HTTPS/TLS 握手且无地区拦截（非 400/451）的最快节点**，自动切换并清理旧长连接。
-- **全组清连 / 按软件精准清连**：支持重连时断开该策略组全部旧连接，或仅精准断开勾选软件的连接而不打断其他后台下载。
+1. **打开自动体检**：启动后自动检查本地代理开关、当前节点与守护软件连通状态，用红/黄/绿大状态卡直接给出人话结论。
+2. **全场唯一主按钮「⚡ 一键自动修复」**：
+   - 若系统代理意外被关（且未开 TUN）→ **自动恢复开启系统代理**；
+   - 若当前节点本身健康快速 → **1 秒自动断开卡死旧连接并刷新 DNS**，不乱换正在用的好节点；
+   - 若当前节点超时、握手失败或地区受限（`400` / `451`）→ **自动全组并发测速 → 挑出所有开启软件均解锁的最快节点 → 自动切换并清连**。
+3. **选节点即刻生效**：在「当前线路」下拉框点选任意节点即自动切换并重连，省去二次确认按钮；支持一键「**测速排序**」。
+4. **真图标卡片式软件守护**：
+   - 自动提取 `.exe` 原生程序图标与微软商店 UWP 应用高清图标（如 Antigravity、Codex）；
+   - 支持直接将桌面图标**拖进窗口**，或点「**✦ 自动发现软件**」一键扫描正在走代理的程序与桌面常见软件；
+   - 每张卡片直观展示活跃加速连接数、漏代理告警、毫秒级畅通胶囊与圆角拨动开关。
+5. **渐进式折叠高级抽屉**：策略组切换、全局/规则模式切换、重连范围控制、清 DNS 与原始诊断日志默认收起在底部「`更多工具与诊断日志 ▾`」中，界面清爽零干扰。
 
 ## 快速开始
 
-1. 确保本机已运行 **Clash Verge Rev** 并启用订阅。
-2. 双击运行 `AI网络急救.cmd`，或生成带自定义高清图标的桌面快捷方式：
+1. 确保本机已打开 **Clash Verge Rev**。
+2. 双击运行 `AI网络急救.cmd`，或一键创建带自定义高清图标的桌面快捷方式：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\AI-Recover.ps1 -Mode InstallShortcut
    ```
@@ -29,23 +29,23 @@
 ## 命令行接口（CLI）
 
 ```powershell
-# 查看代理环境与已纳管软件实时识别状态
+# 傻瓜式一键全自动急救（自动开代理 + 智能判断刷连接或测速换最优线）
+powershell -NoProfile -File .\AI-Recover.ps1 -Mode QuickFix
+
+# 查看代理环境与已守护软件实时识别状态
 powershell -NoProfile -File .\AI-Recover.ps1 -Mode Status
 
-# 扫描本机正在走代理的进程与桌面可导入软件
+# 扫描本机正在走代理的进程与桌面可添加软件
 powershell -NoProfile -File .\AI-Recover.ps1 -Mode ScanApps
 
-# 导入快捷方式或主程序并自动识别
+# 导入桌面快捷方式或主程序
 powershell -NoProfile -File .\AI-Recover.ps1 -Mode ImportApp -AppPath "$HOME\Desktop\GitHub Desktop.lnk"
 
-# 对已启用软件执行连通与出口地区诊断
+# 对已开启守护的软件执行连通诊断
 powershell -NoProfile -File .\AI-Recover.ps1 -Mode Diagnose
 
 # 调用 Mihomo 全组并发测速
 powershell -NoProfile -File .\AI-Recover.ps1 -Mode Speedtest
-
-# 一键智能选优并清理旧连接
-powershell -NoProfile -File .\AI-Recover.ps1 -Mode AutoSwitch
 ```
 
 ## 许可证
