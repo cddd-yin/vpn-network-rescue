@@ -132,9 +132,10 @@ function Save-ManagedApps($Apps) {
 }
 
 function Load-ManagedApps {
+    param([switch]$ReadOnly)
     if (!(Test-Path -LiteralPath $appsFile -PathType Leaf)) {
         $defaults = Get-DefaultApps
-        Save-ManagedApps $defaults
+        if (!$ReadOnly) { Save-ManagedApps $defaults }
         return $defaults
     }
     try {
@@ -160,7 +161,7 @@ function Load-ManagedApps {
     }
     catch {
         $defaults = Get-DefaultApps
-        Save-ManagedApps $defaults
+        if (!$ReadOnly) { Save-ManagedApps $defaults }
         return $defaults
     }
 }
@@ -688,8 +689,11 @@ function Get-RouteState([string]$RequestedGroup = '', $DelayMap = $null) {
 }
 
 function Invoke-GroupSpeedtest($State) {
+    $groupName = [Uri]::EscapeDataString($State.Group)
+    $proxyGroup = Invoke-Clash $State.Pipe GET "/proxies/$groupName"
+    if ($proxyGroup.type -ne 'Selector') { throw '当前组已不是可手动选线的策略组，请重新检测。' }
     $testUrl = [Uri]::EscapeDataString('https://www.gstatic.com/generate_204')
-    $path = "/group/$([Uri]::EscapeDataString($State.Group))/delay?url=$testUrl&timeout=3500"
+    $path = "/group/$groupName/delay?url=$testUrl&timeout=3500&expected=204"
     $delayMap = Invoke-Clash $State.Pipe GET $path '' 7500
     return (Get-RouteState $State.Group $delayMap)
 }
@@ -717,6 +721,45 @@ function Get-ExitTrace($Client) {
     return $null
 }
 
+function Wait-ProbeTask($Task, [Threading.CancellationToken]$Token) {
+    while (!$Task.IsCompleted) {
+        $Token.ThrowIfCancellationRequested()
+        Invoke-UiPump
+        Start-Sleep -Milliseconds 25
+    }
+    return $Task.GetAwaiter().GetResult()
+}
+
+function Test-GoogleLocationRejection($Reply, [Uri]$Uri, [Threading.CancellationToken]$Token) {
+    if ($Uri.DnsSafeHost -notmatch '^(?:[a-z0-9-]+-)?cloudcode-pa\.googleapis\.com$') { return $false }
+    $content = $Reply.Content
+    $maxBytes = 8192
+    if (!$content -or $content.Headers.ContentLength -gt $maxBytes -or
+        $content.Headers.ContentType.MediaType -notmatch '^application/(?:json|[^/]+\+json)$') {
+        return $false
+    }
+
+    try {
+        $stream = Wait-ProbeTask ($content.ReadAsStreamAsync()) $Token
+        $buffer = [byte[]]::new($maxBytes + 1)
+        $offset = 0
+        while ($offset -lt $buffer.Length) {
+            $count = Wait-ProbeTask ($stream.ReadAsync($buffer, $offset, $buffer.Length - $offset, $Token)) $Token
+            if ($count -eq 0) {
+                $json = [Text.Encoding]::UTF8.GetString($buffer, 0, $offset) | ConvertFrom-Json
+                $googleError = $json.error
+                return ($googleError.message -match '\bUser location is not supported for the API use\b' -or
+                    'UNSUPPORTED_LOCATION' -in $googleError.details.reason)
+            }
+            $offset += $count
+        }
+    }
+    catch {
+        # The HTTP response remains useful even when the optional error detail times out.
+    }
+    return $false
+}
+
 function Test-SingleEndpoint($Client, [string]$AppId, [string]$Name, [string]$Method, [string]$Url, [string]$JsonBody = '') {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method), $Url)
@@ -724,43 +767,58 @@ function Test-SingleEndpoint($Client, [string]$AppId, [string]$Name, [string]$Me
     if (-not [string]::IsNullOrEmpty($JsonBody)) {
         $request.Content = [Net.Http.StringContent]::new($JsonBody, [Text.Encoding]::UTF8, 'application/json')
     }
+
     $status = $null
-    $result = 'Unknown'
+    $deadline = [Threading.CancellationTokenSource]::new($Client.Timeout)
     try {
-        $task = $Client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead)
-        while (!$task.IsCompleted) { Invoke-UiPump; Start-Sleep -Milliseconds 30 }
-        $reply = $task.GetAwaiter().GetResult()
-        try { $status = [int]$reply.StatusCode }
-        finally { $reply.Dispose() }
-        $result = switch ($status) {
-            407 { 'ProxyUnavailable' }
-            451 { 'RegionBlocked' }
-            400 { if ($AppId -eq 'antigravity' -or $Url -match 'cloudcode-pa\.googleapis\.com') { 'RegionBlocked' } else { 'HttpResponse' } }
-            default { 'HttpResponse' }
+        $reply = Wait-ProbeTask ($Client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token)) $deadline.Token
+        try {
+            $status = [int]$reply.StatusCode
+            $result = switch ($status) {
+                401 { 'AuthenticationRequired' }
+                407 { 'ProxyUnavailable' }
+                429 { 'RateLimited' }
+                451 { 'RegionBlocked' }
+                { $_ -ge 200 -and $_ -lt 300 } { 'HttpResponse' }
+                { $_ -ge 500 -and $_ -lt 600 } { 'ServiceUnavailable' }
+                default {
+                    if (($status -in 400,403) -and (Test-GoogleLocationRejection $reply $request.RequestUri $deadline.Token)) {
+                        'RegionBlocked'
+                    } else { 'HttpError' }
+                }
+            }
         }
+        finally { $reply.Dispose() }
     }
     catch [OperationCanceledException] { $result = 'Timeout' }
-    catch [Exception] {
-        if ($_.Exception.InnerException -is [OperationCanceledException]) { $result = 'Timeout' }
-        else { $result = 'ConnectionFailed' }
+    catch {
+        $result = if ($deadline.IsCancellationRequested) { 'Timeout' } else { 'ConnectionFailed' }
+        $proxyAuth = [Net.HttpStatusCode]::ProxyAuthenticationRequired
+        for ($cause = $_.Exception; $cause; $cause = $cause.InnerException) {
+            if ($cause.StatusCode -eq $proxyAuth -or
+                ($cause -is [Net.WebException] -and $cause.Response.StatusCode -eq $proxyAuth)) {
+                $status = [int]$proxyAuth
+                $result = 'ProxyUnavailable'
+                break
+            }
+            if ($cause -is [OperationCanceledException]) { $result = 'Timeout' }
+        }
     }
-    finally { $request.Dispose() }
+    finally { $deadline.Dispose(); $request.Dispose() }
 
     $elapsed = $watch.ElapsedMilliseconds
     $badge = switch ($result) {
-        'HttpResponse'    { "畅通 · $elapsed ms" }
-        'RegionBlocked'   { "地区受限 ($status)" }
-        'Timeout'         { '连接超时' }
-        'ConnectionFailed'{ '握手断开' }
-        'ProxyUnavailable'{ '代理未通' }
+        'HttpResponse'           { "端点有响应 · $elapsed ms" }
+        'AuthenticationRequired' { '端点可达 · 需认证' }
+        'RateLimited'            { '请求受限 (429)' }
+        'ServiceUnavailable'     { "服务异常 ($status)" }
+        'HttpError'              { "HTTP $status" }
+        'RegionBlocked'          { "地区限制 ($status)" }
+        'Timeout'                { '连接超时' }
+        'ConnectionFailed'       { '连接或 TLS 失败' }
+        'ProxyUnavailable'       { '代理认证失败 (407)' }
     }
-    $summary = switch ($result) {
-        'HttpResponse'    { "正常 · HTTP $status ($elapsed ms)" }
-        'RegionBlocked'   { "地区受限 · HTTP $status ($elapsed ms)" }
-        'Timeout'         { "超时 ($elapsed ms)" }
-        'ConnectionFailed'{ "TLS/连接失败 ($elapsed ms)" }
-        'ProxyUnavailable'{ '本地代理不可用' }
-    }
+    $summary = if ($null -eq $status) { "$badge ($elapsed ms)" } else { "$badge · HTTP $status ($elapsed ms)" }
     return [PSCustomObject]@{
         AppId      = $AppId
         Name       = $Name
@@ -775,12 +833,14 @@ function Test-SingleEndpoint($Client, [string]$AppId, [string]$Name, [string]$Me
 
 function Get-ConnectionDiagnostic($State, $AppsToTest = $null, [string]$ExtraUrl = '', [switch]$IncludeTrace) {
     if ($null -eq $AppsToTest) {
-        $AppsToTest = @(Load-ManagedApps | Where-Object { $_.Enabled })
+        $AppsToTest = @(Load-ManagedApps -ReadOnly | Where-Object Enabled)
     }
     if ($State.Port -lt 1 -or $State.Port -gt 65535) {
         return [PSCustomObject]@{
             Mode = $State.Mode; Group = $State.Group; Current = $State.Current; Port = $State.Port
             ExitTrace = $null; Results = @(); AllOk = $false; MaxElapsedMs = 0
+            Status = 'InvalidProxyPort'; NeedsRouteRepair = $false
+            Advice = 'Clash 的本地代理端口无效，请检查 Clash Verge 设置。'
             Message = 'Clash 的本地代理端口无效，请检查 Clash Verge 设置。'
         }
     }
@@ -829,16 +889,22 @@ function Get-ConnectionDiagnostic($State, $AppsToTest = $null, [string]$ExtraUrl
         $lines += '提示：系统代理与 TUN 均未开启，点「⚡ 一键自动修复」可自动恢复。'
     }
 
-    $hasBlock = @($results | Where-Object Result -EQ 'RegionBlocked').Count -gt 0
-    $hasFail = @($results | Where-Object Result -In 'Timeout', 'ConnectionFailed', 'ProxyUnavailable').Count -gt 0
+    $statuses = @($results | Select-Object -ExpandProperty Result)
+    $status = if (!$statuses.Count) { 'NoProbes' }
+        elseif ('ProxyUnavailable' -in $statuses) { 'ProxyIssue' }
+        elseif ($statuses | Where-Object { $_ -in 'RegionBlocked', 'Timeout', 'ConnectionFailed' }) { 'RouteIssue' }
+        elseif ($statuses | Where-Object { $_ -in 'RateLimited', 'ServiceUnavailable', 'HttpError' }) { 'ServiceIssue' }
+        elseif ('AuthenticationRequired' -in $statuses) { 'EndpointReachable' }
+        else { 'Reachable' }
     $maxMs = if ($results.Count -gt 0) { ($results | Measure-Object -Property ElapsedMs -Maximum).Maximum } else { 0 }
 
-    $advice = if ($hasBlock) {
-        '结论：当前节点存在地区限制，请直接点上方「⚡ 一键自动修复」自动换到可用节点。'
-    } elseif ($hasFail) {
-        '结论：存在超时或握手中断，请点上方「⚡ 一键自动修复」自动换线并重连。'
-    } else {
-        '结论：所有开启守护的软件均畅通可用。'
+    $advice = switch ($status) {
+        'NoProbes'          { '当前没有可检查的端点。' }
+        'ProxyIssue'        { '代理请求收到认证要求，请检查 Clash 或上游代理设置。' }
+        'RouteIssue'        { '检测到地区响应、超时或连接失败，适合试线。' }
+        'ServiceIssue'      { '端点返回 HTTP 异常，请结合具体状态检查服务。' }
+        'EndpointReachable' { '匿名探测已到达端点，账号权限和模型需在软件内验证。' }
+        'Reachable'         { '已收到所有匿名探测端点的成功响应。' }
     }
 
     return [PSCustomObject]@{
@@ -848,142 +914,204 @@ function Get-ConnectionDiagnostic($State, $AppsToTest = $null, [string]$ExtraUrl
         Port         = $State.Port
         ExitTrace    = $trace
         Results      = $results
-        AllOk        = (-not $hasBlock -and -not $hasFail)
+        AllOk        = $status -in 'EndpointReachable', 'Reachable'
+        Status       = $status
+        NeedsRouteRepair = $status -eq 'RouteIssue'
         MaxElapsedMs = [int]$maxMs
-        Message      = ($lines -join "`r`n") + "`r`n" + $advice
+        Advice       = $advice
+        Message      = (@($lines) + $advice) -join "`r`n"
     }
 }
 
-function Set-Route($State, [string]$TargetNode, [bool]$CleanAll = $true, $EnabledApps = $null) {
+function Get-GroupSelection($State) {
     $groupPath = '/proxies/' + [Uri]::EscapeDataString($State.Group)
+    $selection = (Invoke-Clash $State.Pipe GET $groupPath).now
+    if (!$selection) { throw 'Clash 未返回当前节点。' }
+    return $selection
+}
+
+function Set-GroupSelection($State, [string]$TargetNode) {
+    $path = '/proxies/' + [Uri]::EscapeDataString($State.Group)
+    $body = @{ name = $TargetNode } | ConvertTo-Json -Compress
+    Invoke-Clash $State.Pipe PUT $path $body | Out-Null
+    Confirm-GroupSelection $State $TargetNode
+}
+
+function Confirm-GroupSelection($State, [string]$ExpectedNode) {
+    if ((Get-GroupSelection $State) -cne $ExpectedNode) { throw '当前节点与预期不同，已停止操作。' }
+}
+
+function Set-Route($State, [string]$TargetNode, [bool]$CleanAll = $true, $EnabledApps = $null, [switch]$VerifiedSelection) {
     $route = $State.Items | Where-Object Name -CEQ $TargetNode | Select-Object -First 1
     if (!$route) { throw '该节点已不在当前列表中，请重新打开试试。' }
 
     $didChange = $State.Current -cne $TargetNode
     if ($didChange -and $route.ReconnectOnly) { throw '该项为自动策略组，仅在当前选中时支持重连。' }
-    if ($didChange) {
-        $body = @{ name = $TargetNode } | ConvertTo-Json -Compress
-        Invoke-Clash $State.Pipe PUT $groupPath $body | Out-Null
-        $group = Invoke-Clash $State.Pipe GET $groupPath
-        if ($group.now -cne $TargetNode) { throw '节点切换未生效，请重试。' }
-    }
+    if ($didChange -and !$VerifiedSelection) { Set-GroupSelection $State $TargetNode }
+    else { Confirm-GroupSelection $State $TargetNode }
 
     $summary = if ($didChange) { "已切换到「$TargetNode」" } else { "已保持「$TargetNode」并刷新连接" }
     $closedTotal = 0
-
     try {
         if ($CleanAll) {
             $connections = (Invoke-Clash $State.Pipe GET '/connections').connections
-            foreach ($connection in $connections) {
-                if ($State.Group -cnotin $connection.chains -or $connection.id -notmatch '^[0-9a-f-]{36}$') { continue }
-                if ($didChange -and $TargetNode -cin $connection.chains) { continue }
-                if (Invoke-Clash $State.Pipe DELETE ("/connections/" + $connection.id)) { $closedTotal++ }
-            }
-        }
-        else {
-            if ($null -eq $EnabledApps) { $EnabledApps = @(Load-ManagedApps | Where-Object { $_.Enabled }) }
-            $snap = Get-LiveNetworkSnapshot $State
-            $targetIds = [Collections.Generic.HashSet[string]]::new()
-            foreach ($app in $EnabledApps) {
-                $rec = Get-AppLiveRecognition $app $snap $State
-                foreach ($cid in $rec.ConnectionIds) { [void]$targetIds.Add($cid) }
-            }
-            foreach ($cid in $targetIds) {
-                if ($cid -match '^[0-9a-f-]{36}$' -and (Invoke-Clash $State.Pipe DELETE ("/connections/" + $cid))) {
-                    $closedTotal++
+            $ids = @(
+                foreach ($connection in $connections) {
+                    if ($State.Group -cnotin $connection.chains) { continue }
+                    if ($didChange -and $TargetNode -cin $connection.chains) { continue }
+                    $connection.id
                 }
-            }
+            )
+        } else {
+            if ($null -eq $EnabledApps) { $EnabledApps = @(Load-ManagedApps | Where-Object Enabled) }
+            $snap = Get-LiveNetworkSnapshot $State
+            $ids = @(
+                foreach ($app in $EnabledApps) {
+                    (Get-AppLiveRecognition $app $snap $State).ConnectionIds
+                }
+            ) | Select-Object -Unique
         }
     }
     catch {
-        return "$summary（已清理 $closedTotal 条卡死连接）。"
+        Confirm-GroupSelection $State $TargetNode
+        return "$summary，未能获取待清理连接。"
     }
+
+    foreach ($cid in $ids) {
+        if ($cid -notmatch '^[0-9a-f-]{36}$') { continue }
+        Confirm-GroupSelection $State $TargetNode
+        try {
+            if (Invoke-Clash $State.Pipe DELETE ("/connections/" + $cid)) { $closedTotal++ }
+        }
+        catch {
+            Confirm-GroupSelection $State $TargetNode
+            return "$summary，连接清理中断，已清理 $closedTotal 条。"
+        }
+    }
+    Confirm-GroupSelection $State $TargetNode
 
     return "$summary，已清理 $closedTotal 条旧连接，直接回软件重试即可。"
 }
 
 function Invoke-AutoSelectBest($State, $AppsToTest, [bool]$CleanAll = $true, [scriptblock]$OnProgress = $null) {
-    $groupPath = '/proxies/' + [Uri]::EscapeDataString($State.Group)
-    if ($OnProgress) { & $OnProgress "正在测速筛选最快节点..." }
+    if ($null -eq $AppsToTest) { $AppsToTest = @(Load-ManagedApps | Where-Object Enabled) }
+    if (!@($AppsToTest).Count) { throw '请先开启至少一个软件的连通探测。' }
+    if ($OnProgress) { & $OnProgress '正在测速筛选最快节点...' }
     $tested = Invoke-GroupSpeedtest $State
+    if ($tested.Group -cne $State.Group -or $tested.Current -cne $State.Current) {
+        throw '测速期间策略组或节点已变化，请重新诊断。'
+    }
 
     $candidates = @($tested.Items | Where-Object {
         $_.DelayMs -gt 0 -and -not $_.ReconnectOnly -and $_.Name -notmatch '香港'
     } | Sort-Object SortDelay | Select-Object -First 5)
+    if ($candidates.Count -eq 0) { throw '没有找到通过测速的候选节点。' }
 
-    if ($candidates.Count -eq 0) {
-        throw '没有找到可用的低延迟节点，请检查网络或 Clash 订阅是否过期。'
-    }
+    $original = $tested.Current
+    $expected = $original
+    $pending = $null
+    $wroteSelection = $false
+    try {
+        foreach ($cand in $candidates) {
+            if ($OnProgress) { & $OnProgress "正在验证高速节点：$($cand.Name) ($($cand.DelayMs) ms)..." }
+            Confirm-GroupSelection $tested $expected
+            if ($cand.Name -cne $expected) {
+                $pending = $cand.Name
+                $wroteSelection = $true
+                Set-GroupSelection $tested $pending
+                $expected = $pending
+                $pending = $null
+            }
+            $probeState = $tested.PSObject.Copy()
+            $probeState.Current = $expected
+            $diag = Get-ConnectionDiagnostic $probeState $AppsToTest '' -IncludeTrace
+            if (!$diag.AllOk) { continue }
 
-    $original = $State.Current
-    foreach ($cand in $candidates) {
-        if ($OnProgress) { & $OnProgress "正在验证高速节点：$($cand.Name) ($($cand.DelayMs) ms)..." }
-        $body = @{ name = $cand.Name } | ConvertTo-Json -Compress
-        Invoke-Clash $tested.Pipe PUT $groupPath $body | Out-Null
-        $diag = Get-ConnectionDiagnostic $tested $AppsToTest '' -IncludeTrace
-        if ($diag.AllOk) {
-            $switchMsg = Set-Route $tested $cand.Name $CleanAll $AppsToTest
+            $switchMsg = Set-Route $tested $cand.Name $CleanAll $AppsToTest -VerifiedSelection
             return [PSCustomObject]@{
                 Success    = $true
                 Selected   = $cand.Name
                 DelayMs    = $cand.DelayMs
                 TestedList = $tested
                 Diagnostic = $diag
-                Message    = "已自动选优并切至「$($cand.Name)」($($cand.DelayMs) ms)`r`n$switchMsg`r`n$($diag.Message)"
+                Message    = "候选节点「$($cand.Name)」通过端点探测 ($($cand.DelayMs) ms)。$switchMsg" +
+                    [Environment]::NewLine + $diag.Message
             }
         }
+        throw '候选节点均未通过端点探测。'
     }
-
-    $restoreBody = @{ name = $original } | ConvertTo-Json -Compress
-    Invoke-Clash $tested.Pipe PUT $groupPath $restoreBody | Out-Null
-    throw '前 5 个最快节点均未通过软件连通验证，已为你保留原节点。'
+    catch {
+        if (!$wroteSelection) { throw }
+        $failure = $_.Exception.Message
+        try {
+            $active = Get-GroupSelection $tested
+            if ($active -ceq $original) {
+                $recovery = '原节点仍在使用。'
+            } elseif ($active -ceq $expected -or $active -ceq $pending) {
+                Set-GroupSelection $tested $original
+                $recovery = '已恢复原节点。'
+            } else {
+                $recovery = '检测到其他操作已改动节点，保留当前选择。'
+            }
+        }
+        catch {
+            throw "$failure 无法确认原节点已恢复：$($_.Exception.Message)"
+        }
+        throw "$failure $recovery"
+    }
 }
 
-# 傻瓜式一键全自动急救：自动开系统代理 -> 测当前线 -> 好线直接清旧连接+清DNS，坏线/慢线自动测速换最优线！
 function Invoke-SmartQuickFix([string]$RequestedGroup = '', $AppsToTest = $null, [bool]$CleanAll = $true, [scriptblock]$OnProgress = $null) {
     if ($OnProgress) { & $OnProgress '正在检查本地代理开关与 Clash 状态...' }
     $state = Get-RouteState $RequestedGroup
     $fixedProxy = $false
-    if (-not $state.SysProxyEnabled -and -not $state.TunEnabled) {
+    if ($state.Port -ge 1 -and $state.Port -le 65535 -and !$state.SysProxyEnabled -and !$state.TunEnabled) {
         Enable-WindowsSystemProxy $state.Port
         $fixedProxy = $true
         $state = Get-RouteState $RequestedGroup
     }
 
-    if ($null -eq $AppsToTest -or @($AppsToTest).Count -eq 0) {
-        $AppsToTest = @(Load-ManagedApps | Where-Object { $_.Enabled })
-    }
-
+    if ($null -eq $AppsToTest) { $AppsToTest = @(Load-ManagedApps | Where-Object Enabled) }
     if ($OnProgress) { & $OnProgress "正在检测当前节点「$($state.Current)」..." }
     $curDiag = Get-ConnectionDiagnostic $state $AppsToTest '' -IncludeTrace
-    $null = & ipconfig.exe /flushdns 2>$null
+    $prefix = if ($fixedProxy) { '已开启系统代理。' } else { '' }
+    $tryFasterRoute = $curDiag.Status -eq 'Reachable' -and $curDiag.MaxElapsedMs -gt 1100
 
-    # 若当前节点全部连通、非香港且响应较快 (<= 1100ms)，直接断开卡死旧连接即可，无需折腾换IP
-    if ($curDiag.AllOk -and $curDiag.MaxElapsedMs -le 1100 -and $state.Current -notmatch '香港') {
-        $cleanMsg = Set-Route $state $state.Current $CleanAll $AppsToTest
-        $prefix = if ($fixedProxy) { '已自动开启系统代理，' } else { '' }
+    if (!$curDiag.AllOk -and !$curDiag.NeedsRouteRepair) {
+        return [PSCustomObject]@{
+            Action     = 'DiagnosticsOnly'
+            Selected   = $state.Current
+            TestedList = $null
+            Diagnostic = $curDiag
+            Headline   = '已完成诊断'
+            Subtitle   = "$prefix$($curDiag.Advice)"
+            Message    = "$prefix$($curDiag.Message)"
+        }
+    }
+
+    $null = & ipconfig.exe /flushdns 2>$null
+    if ($curDiag.AllOk -and !$tryFasterRoute) {
+        $cleanMsg = Set-Route $state $state.Current $CleanAll $AppsToTest -VerifiedSelection
         return [PSCustomObject]@{
             Action     = 'RefreshedCurrent'
             Selected   = $state.Current
             TestedList = $null
             Diagnostic = $curDiag
-            Headline   = "修复完成 · 当前线路很健康"
-            Subtitle   = "${prefix}已为你清理卡死连接并刷新 DNS，直接回软件重试即可"
-            Message    = "${prefix}$cleanMsg`r`n$($curDiag.Message)"
+            Headline   = '已刷新当前线路'
+            Subtitle   = "$prefix$($curDiag.Advice)"
+            Message    = "$prefix$cleanMsg" + [Environment]::NewLine + $curDiag.Message
         }
     }
 
-    # 否则自动并发测速并切换到最快可用节点
     $autoRes = Invoke-AutoSelectBest $state $AppsToTest $CleanAll $OnProgress
-    $prefix = if ($fixedProxy) { '已自动开启系统代理，并' } else { '已自动' }
     return [PSCustomObject]@{
         Action     = 'SwitchedBest'
         Selected   = $autoRes.Selected
         TestedList = $autoRes.TestedList
         Diagnostic = $autoRes.Diagnostic
-        Headline   = "修复完成 · 已换至 $($autoRes.Selected)"
-        Subtitle   = "${prefix}切换到最快可用节点 ($($autoRes.DelayMs) ms) 并清理旧连接，直接回软件重试即可"
-        Message    = $autoRes.Message
+        Headline   = "已选用 $($autoRes.Selected)"
+        Subtitle   = "$prefix$($autoRes.Diagnostic.Advice)"
+        Message    = "$prefix$($autoRes.Message)"
     }
 }
 
@@ -1035,7 +1163,7 @@ if ($Mode -eq 'RemoveApp') {
 if ($Mode -eq 'Status') {
     $state = Get-RouteState $Group
     $snap = Get-LiveNetworkSnapshot $state
-    $apps = Load-ManagedApps
+    $apps = Load-ManagedApps -ReadOnly
     $appStats = @(foreach ($a in $apps) { Get-AppLiveRecognition $a $snap $state })
     [PSCustomObject]@{
         Mode            = $state.Mode
@@ -1056,7 +1184,7 @@ if ($Mode -eq 'Speedtest') {
 }
 if ($Mode -eq 'Diagnose') {
     $state = Get-RouteState $Group
-    $enabledApps = @(Load-ManagedApps | Where-Object { $_.Enabled })
+    $enabledApps = @(Load-ManagedApps -ReadOnly | Where-Object Enabled)
     Get-ConnectionDiagnostic $state $enabledApps $CustomUrl -IncludeTrace | ConvertTo-Json -Depth 4
     return
 }
@@ -1712,7 +1840,7 @@ function Refresh-AppCards {
             $badgeTxt = if ($script:probeBadges.ContainsKey($app.Id)) { $script:probeBadges[$app.Id] } else { '待体检' }
 
             $pBg = $bPillIdle; $pBd = $bPillIdleBd; $pFg = $bSubtle
-            if ($resState -eq 'HttpResponse') {
+            if ($resState -in 'HttpResponse', 'AuthenticationRequired') {
                 $pBg = $bEmeraldBg; $pBd = $bEmeraldBd; $pFg = $bEmerald
             } elseif ($resState -ne 'Idle') {
                 $pBg = $bRedBg; $pBd = $bRedBd; $pFg = $bRed
@@ -1804,18 +1932,20 @@ function Run-FullHealthCheck {
         if (-not $script:routeState.SysProxyEnabled -and -not $script:routeState.TunEnabled) {
             Set-HeroVisual 'Warn' '系统代理未开启' '软件可能无法连上外网，点击右侧「⚡ 一键自动修复」即可自动开启并连通'
         }
-        elseif (-not $diag.AllOk) {
-            Set-HeroVisual 'Err' '发现连接异常 · 请点一键修复' "当前「$($script:routeState.Current)」部分软件受限或超时，一键修复将自动换到最快可用线路"
+        elseif ($diag.NeedsRouteRepair) {
+            Set-HeroVisual 'Err' '发现连接异常' $diag.Advice
         }
-        elseif ($diag.MaxElapsedMs -gt 1200) {
+        elseif (-not $diag.AllOk) {
+            Set-HeroVisual 'Warn' '请查看诊断结果' $diag.Advice
+        }
+        elseif ($diag.Status -eq 'Reachable' -and $diag.MaxElapsedMs -gt 1200) {
             Set-HeroVisual 'Warn' "网络能通但偏慢 ($($diag.MaxElapsedMs) ms)" "当前「$($script:routeState.Current)」响应较慢$locTxt，点「⚡ 一键自动修复」可换更快线路"
         }
         elseif ($stats.LeakCount -gt 0) {
             Set-HeroVisual 'Warn' "线路畅通 · 有软件未走代理" "当前「$($script:routeState.Current)」正常$locTxt，但下方提示有连接未走代理（建议开 Clash TUN）"
         }
         else {
-            $minMs = if ($diag.Results.Count -gt 0) { ($diag.Results | Measure-Object -Property ElapsedMs -Minimum).Minimum } else { $diag.MaxElapsedMs }
-            Set-HeroVisual 'Ok' "网络畅通 · 全部软件正常" "当前「$($script:routeState.Current)」$locTxt  ·  响应 $minMs ms"
+            Set-HeroVisual 'Ok' "探测端点可达$locTxt" $diag.Advice
         }
         $logConsole.Text = $diag.Message
     }
@@ -1955,10 +2085,11 @@ $quickFixBtn.Add_Click({
                 $script:probeBadges[$r.AppId] = $r.Badge
             }
         }
-        $fresh = if ($res.TestedList) { Get-RouteState $reqGrp } else { Get-RouteState $reqGrp }
+        $fresh = Get-RouteState $reqGrp
         Apply-RouteState $fresh
         [void](Refresh-AppCards)
-        Set-HeroVisual 'Ok' $res.Headline $res.Subtitle
+        $level = if ($res.Action -eq 'DiagnosticsOnly') { 'Warn' } else { 'Ok' }
+        Set-HeroVisual $level $res.Headline $res.Subtitle
         $logConsole.Text = $res.Message
     }
     catch {
