@@ -1,0 +1,166 @@
+﻿Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'AI-Recover.ps1')
+
+$script:passed = 0
+$script:failed = 0
+
+function Assert-Equal($Actual, $Expected, [string]$Message) {
+    if ($Actual -cne $Expected) {
+        throw "$Message (expected: '$Expected', actual: '$Actual')"
+    }
+}
+
+function Assert-True($Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+}
+
+function Run-Test([string]$Name, [scriptblock]$Body) {
+    try {
+        & $Body
+        $script:passed++
+        Write-Host "PASS $Name"
+    }
+    catch {
+        $script:failed++
+        Write-Host "FAIL $Name :: $($_.Exception.Message)"
+    }
+}
+
+$baseState = [PSCustomObject]@{
+    Mode = 'rule'; Group = '良心云'; Current = 'JP-01'; Port = 7897
+    SysProxyEnabled = $true; TunEnabled = $false
+}
+
+Run-Test 'Probe pill separates 401 EndpointReachable (Sky) from 204 Reachable (Emerald)' {
+    $p401 = Get-ProbePillPresentation ([PSCustomObject]@{ Result = 'AuthenticationRequired'; HttpStatus = 401; ElapsedMs = 312; Badge = '端点可达'; Summary = '收到 HTTP 401' })
+    $p204 = Get-ProbePillPresentation ([PSCustomObject]@{ Result = 'HttpResponse'; HttpStatus = 204; ElapsedMs = 148; Badge = '畅通'; Summary = '收到 HTTP 204' })
+    Assert-Equal $p401.Tone 'Sky' '401 must use Sky tone, not Emerald'
+    Assert-True ($p401.Text -match '401' -and $p401.Text -match '312 ms') '401 pill should show status and ms'
+    Assert-Equal $p204.Tone 'Emerald' '204 must use Emerald tone'
+    Assert-True ($p204.Text -match '148 ms') '204 pill should show ms'
+}
+
+Run-Test 'Probe pill maps 429/503/407 to Amber and RegionBlocked/Timeout to Coral' {
+    foreach ($res in @('RateLimited', 'ServiceUnavailable', 'HttpError', 'ProxyUnavailable')) {
+        $p = Get-ProbePillPresentation ([PSCustomObject]@{ Result = $res; HttpStatus = 429; ElapsedMs = 200; Badge = $res; Summary = $res })
+        Assert-Equal $p.Tone 'Amber' "$res should map to Amber"
+    }
+    foreach ($res in @('RegionBlocked', 'Timeout', 'ConnectionFailed')) {
+        $p = Get-ProbePillPresentation ([PSCustomObject]@{ Result = $res; HttpStatus = 451; ElapsedMs = 0; Badge = $res; Summary = $res })
+        Assert-Equal $p.Tone 'Coral' "$res should map to Coral"
+    }
+    $skip = Get-ProbePillPresentation ([PSCustomObject]@{ Result = 'SkippedMethod'; HttpStatus = $null; ElapsedMs = 0; Badge = '预览未执行'; Summary = '跳过' })
+    Assert-Equal $skip.Tone 'Idle' 'SkippedMethod should stay Idle'
+}
+
+Run-Test 'Hero presentation honors every Gemini handoff status cleanly' {
+    $hEndpoint = Get-HeroPresentation $baseState ([PSCustomObject]@{
+        Status = 'EndpointReachable'; AllOk = $true; NeedsRouteRepair = $false; MaxElapsedMs = 380
+        ExitTrace = [PSCustomObject]@{ Loc = 'JP'; Colo = 'NRT' }; Advice = '匿名探测已到达端点，账号权限和模型需在软件内验证。'
+    })
+    Assert-Equal $hEndpoint.Level 'Info' 'EndpointReachable should map to Info'
+    Assert-True ($hEndpoint.Meta -match 'JP/NRT' -and $hEndpoint.Meta -match '380 ms') 'Hero meta should include exit and latency'
+
+    $hRoute = Get-HeroPresentation $baseState ([PSCustomObject]@{
+        Status = 'RouteIssue'; AllOk = $false; NeedsRouteRepair = $true; MaxElapsedMs = 0
+        ExitTrace = $null; Advice = '检测到地区响应、超时或连接失败，适合试线。'
+    })
+    Assert-Equal $hRoute.Level 'Err' 'RouteIssue must map to Err'
+
+    $hService = Get-HeroPresentation $baseState ([PSCustomObject]@{
+        Status = 'ServiceIssue'; AllOk = $false; NeedsRouteRepair = $false; MaxElapsedMs = 220
+        ExitTrace = $null; Advice = '端点返回 HTTP 异常'
+    })
+    Assert-Equal $hService.Level 'Warn' 'ServiceIssue must map to Warn'
+
+    $hProxy = Get-HeroPresentation $baseState ([PSCustomObject]@{
+        Status = 'ProxyIssue'; AllOk = $false; NeedsRouteRepair = $false; MaxElapsedMs = 50
+        ExitTrace = $null; Advice = '代理认证 407'
+    })
+    Assert-Equal $hProxy.Level 'Warn' 'ProxyIssue must map to Warn'
+
+    $hPort = Get-HeroPresentation $baseState ([PSCustomObject]@{
+        Status = 'InvalidProxyPort'; AllOk = $false; NeedsRouteRepair = $false; MaxElapsedMs = 0
+        ExitTrace = $null; Advice = '无效端口'
+    })
+    Assert-Equal $hPort.Level 'Err' 'InvalidProxyPort must map to Err'
+}
+
+Run-Test 'Hero presentation alerts when direct leak exists even if endpoints are reachable' {
+    $hLeak = Get-HeroPresentation $baseState ([PSCustomObject]@{
+        Status = 'EndpointReachable'; AllOk = $true; NeedsRouteRepair = $false; MaxElapsedMs = 250
+        ExitTrace = $null; Advice = '端点可达'
+    }) ([PSCustomObject]@{ ActiveApps = 1; LeakCount = 1; OtherProxyCount = 0 })
+    Assert-Equal $hLeak.Level 'Warn' 'Direct leak must elevate hero to Warn'
+    Assert-True ($hLeak.Title -match '直连') 'Hero title should mention direct leak'
+}
+
+Run-Test 'Plan presentation translates Action, Proxy, DNS and ConnectionScope accurately' {
+    $pTest = Get-QuickFixPlanPresentation ([PSCustomObject]@{
+        Action = 'TestCandidates'; EnableSystemProxy = $true; FlushDns = $true
+        ConnectionScope = 'OwnedAppsInGroup'; Group = '良心云'; Advice = '适合试线'
+    })
+    Assert-Equal $pTest.Tone 'Coral' 'TestCandidates should use Coral'
+    Assert-True ($pTest.OneLiner -match '开系统代理' -and $pTest.OneLiner -match '仅清守护软件连接') 'OneLiner must show proxy enable and scoped cleanup'
+    Assert-True ($pTest.ScopeTxt -match '仅清理守护软件') 'Scope text must match OwnedAppsInGroup'
+
+    $pDiag = Get-QuickFixPlanPresentation ([PSCustomObject]@{
+        Action = 'DiagnosticsOnly'; EnableSystemProxy = $false; FlushDns = $false
+        ConnectionScope = 'None'; Group = '良心云'; Advice = '仅诊断'
+    })
+    Assert-Equal $pDiag.Tone 'Amber' 'DiagnosticsOnly should use Amber'
+    Assert-True ($pDiag.ScopeTxt -match '不清理') 'None scope must state no cleanup'
+}
+
+Run-Test 'Route evidence summary redacts Process-Path rulePayload and classifies OtherProxy/Direct' {
+    $rec = [PSCustomObject]@{
+        AppId = 'codex'; Name = 'Codex'; ConnectionsAvailable = $true; RunningCount = 2
+        HostHintConns = 0; ProcessHintConns = 0
+        RouteEvidence = @(
+            [PSCustomObject]@{ Id = '1'; Evidence = 'SocketOwner'; Route = 'SelectedGroup'; Host = 'chatgpt.com'; Rule = 'ProcessPath'; RulePayload = 'C:\Secret\codex.exe'; Chains = @('JP-01', '良心云') }
+            [PSCustomObject]@{ Id = '2'; Evidence = 'ClashProcess'; Route = 'OtherProxy'; Host = 'api.openai.com'; Rule = 'DomainSuffix'; RulePayload = 'openai.com'; Chains = @('US-Alt', 'OtherGroup') }
+        )
+    }
+    $sum = Get-RouteEvidenceSummary $rec
+    Assert-Equal $sum.SelectedCount 1 'Should count 1 SelectedGroup'
+    Assert-Equal $sum.OtherProxyCount 1 'Should count 1 OtherProxy'
+    Assert-Equal $sum.ChipTone 'Amber' 'Mixed with OtherProxy should alert Amber'
+    Assert-True ($sum.Rows[0].RuleText -notmatch 'Secret') 'ProcessPath RulePayload must be redacted'
+    Assert-Equal $sum.Rows[1].RuleText 'DomainSuffix(openai.com)' 'DomainSuffix payload should remain visible'
+}
+
+Run-Test 'Redacted diagnostic report masks IPv4 last two octets and includes sections' {
+    $diag = [PSCustomObject]@{
+        Status = 'EndpointReachable'; MaxElapsedMs = 210; Advice = '端点可达'
+        ExitTrace = [PSCustomObject]@{ Loc = 'JP'; Colo = 'NRT'; Ip = '203.0.113.42' }
+        Results = @(
+            [PSCustomObject]@{ Name = 'Codex'; Result = 'AuthenticationRequired'; HttpStatus = 401; ElapsedMs = 210; Summary = 'IP 198.51.100.77 返回 401' }
+        )
+    }
+    $plan = [PSCustomObject]@{ Action = 'RefreshCurrent'; EnableSystemProxy = $false; FlushDns = $true; ConnectionScope = 'Group'; Group = '良心云'; Advice = '刷新' }
+    $rows = @([PSCustomObject]@{ AppName = 'Codex'; RouteLabel = '当前组'; EvLabel = 'TCP归属'; Host = 'chatgpt.com'; RuleText = 'DomainSuffix(chatgpt.com)'; ChainText = 'JP-01 → 良心云' })
+    $md = Format-RedactedDiagnosticReport $baseState $diag $plan $rows
+    Assert-True ($md -notmatch '198\.51\.100\.77' -and $md -match '198\.51\.\*\.\*') 'Report must mask IPv4 addresses'
+    Assert-True ($md -match '### 端点探测' -and $md -match '### 修复预演' -and $md -match '### 活跃路由快照') 'Report must include all structured sections'
+}
+
+Run-Test 'Route evidence summary collapses duplicate host/rule entries with count badge' {
+    $rec = [PSCustomObject]@{
+        AppId = 'antigravity'; Name = 'Antigravity'; ConnectionsAvailable = $true; RunningCount = 3
+        HostHintConns = 0; ProcessHintConns = 0
+        RouteEvidence = @(
+            [PSCustomObject]@{ Id = '1'; Evidence = 'SocketOwner'; Route = 'SelectedGroup'; Host = 'daily-cloudcode-pa.googleapis.com'; Rule = 'DomainKeyword'; RulePayload = 'google'; Chains = @('JP-01', '良心云') }
+            [PSCustomObject]@{ Id = '2'; Evidence = 'SocketOwner'; Route = 'SelectedGroup'; Host = 'daily-cloudcode-pa.googleapis.com'; Rule = 'DomainKeyword'; RulePayload = 'google'; Chains = @('JP-01', '良心云') }
+            [PSCustomObject]@{ Id = '3'; Evidence = 'SocketOwner'; Route = 'SelectedGroup'; Host = 'play.googleapis.com'; Rule = 'DomainKeyword'; RulePayload = 'google'; Chains = @('JP-01', '良心云') }
+        )
+    }
+    $sum = Get-RouteEvidenceSummary $rec
+    Assert-Equal $sum.Rows.Count 2 'Identical route tuples should collapse into 2 grouped rows'
+    Assert-Equal $sum.Rows[0].Count 2 'First grouped row should have count 2'
+    Assert-True ($sum.Rows[0].HostDisplay -match '×2') 'HostDisplay should show ×2 count'
+}
+
+Write-Host "$script:passed passed, $script:failed failed."
+if ($script:failed -gt 0) { exit 1 }

@@ -9,6 +9,8 @@ param(
     [string]$AppId = '',
     [string]$PreviewOut = '',
     [switch]$ExpandDrawer,
+    [ValidateSet('Routes', 'Plan', 'Tools')]
+    [string]$DrawerTab = 'Routes',
     [switch]$CleanAllGroupConns
 )
 
@@ -1278,6 +1280,295 @@ function Set-ClashMode($State, [string]$NewMode) {
     Invoke-Clash $State.Pipe PATCH '/configs' $body | Out-Null
 }
 
+function Get-ProbePillPresentation($ProbeResult) {
+    if ($null -eq $ProbeResult) {
+        return [PSCustomObject]@{
+            Tone    = 'Idle'
+            Text    = '待体检'
+            Tooltip = '点击可自定义该软件的检测网址'
+        }
+    }
+    $res = [string]$ProbeResult.Result
+    $ms = [int]$ProbeResult.ElapsedMs
+    $http = $ProbeResult.HttpStatus
+    $badge = if ([string]::IsNullOrWhiteSpace([string]$ProbeResult.Badge)) { $res } else { [string]$ProbeResult.Badge }
+    $summary = if ([string]::IsNullOrWhiteSpace([string]$ProbeResult.Summary)) { $badge } else { [string]$ProbeResult.Summary }
+
+    $tone = switch ($res) {
+        'HttpResponse'           { 'Emerald' }
+        'AuthenticationRequired' { 'Sky' }
+        'RateLimited'            { 'Amber' }
+        'ServiceUnavailable'     { 'Amber' }
+        'HttpError'              { 'Amber' }
+        'ProxyUnavailable'       { 'Amber' }
+        'SkippedMethod'          { 'Idle' }
+        'Idle'                   { 'Idle' }
+        default                  { 'Coral' }
+    }
+    $text = switch ($res) {
+        'HttpResponse'           { if ($ms -gt 0) { "畅通 · $ms ms" } else { '畅通' } }
+        'AuthenticationRequired' { if ($ms -gt 0) { "可达(401) · $ms ms" } else { '端点可达 · 401' } }
+        'RateLimited'            { if ($ms -gt 0) { "限流(429) · $ms ms" } else { '限流 · 429' } }
+        'ServiceUnavailable'     { if ($http) { "服务异常($http)" } else { '服务异常' } }
+        'HttpError'              { if ($http) { "HTTP $http" } else { 'HTTP 异常' } }
+        'ProxyUnavailable'       { '代理认证 · 407' }
+        'RegionBlocked'          { '地区受限' }
+        'Timeout'                { '连接超时' }
+        'ConnectionFailed'       { '连接失败' }
+        'SkippedMethod'          { '预览未执行' }
+        default                  { $badge }
+    }
+    return [PSCustomObject]@{
+        Tone    = $tone
+        Text    = $text
+        Tooltip = "$summary`r`n点击可自定义该软件的检测网址"
+    }
+}
+
+function Get-HeroPresentation($RouteState, $Diagnostic, $RouteStats = $null) {
+    if ($null -eq $RouteState) {
+        return [PSCustomObject]@{
+            Level   = 'Err'
+            Title   = '尚未连接 Clash Verge'
+            Sub     = '请先启动 Clash Verge，再点击「重新体检」'
+            Meta    = 'Clash 管道未就绪'
+            CtaText = '⚡ 重新检测'
+        }
+    }
+    if ($null -eq $Diagnostic) {
+        return [PSCustomObject]@{
+            Level   = 'Info'
+            Title   = "当前线路：$($RouteState.Current)"
+            Sub     = '开启下方软件右侧开关，即可自动验证连通状态'
+            Meta    = "策略组 $($RouteState.Group) · 模式 $($RouteState.Mode)"
+            CtaText = '⚡ 一键自动修复'
+        }
+    }
+
+    $locPart = if ($Diagnostic.ExitTrace -and $Diagnostic.ExitTrace.Loc) {
+        $colo = if ($Diagnostic.ExitTrace.Colo) { "/$($Diagnostic.ExitTrace.Colo)" } else { '' }
+        "出口 $($Diagnostic.ExitTrace.Loc)$colo"
+    } else { '' }
+    $msPart = if ($Diagnostic.MaxElapsedMs -gt 0) { "最慢 $($Diagnostic.MaxElapsedMs) ms" } else { '' }
+    $metaParts = @()
+    if ($locPart) { $metaParts += $locPart }
+    if ($msPart) { $metaParts += $msPart }
+    $metaParts += "策略组 $($RouteState.Group)"
+    $meta = $metaParts -join ' · '
+
+    $leakCount = if ($RouteStats -and $null -ne $RouteStats.LeakCount) { [int]$RouteStats.LeakCount } else { 0 }
+    $otherProxyCount = if ($RouteStats -and $null -ne $RouteStats.OtherProxyCount) { [int]$RouteStats.OtherProxyCount } else { 0 }
+
+    if ($Diagnostic.Status -eq 'InvalidProxyPort') {
+        return [PSCustomObject]@{ Level = 'Err'; Title = 'Clash 本地代理端口无效'; Sub = $Diagnostic.Advice; Meta = $meta; CtaText = '⚡ 检查修复' }
+    }
+    if ($Diagnostic.Status -eq 'ProxyIssue') {
+        return [PSCustomObject]@{ Level = 'Warn'; Title = '本地或上游代理需要认证 (407)'; Sub = $Diagnostic.Advice; Meta = $meta; CtaText = '⚡ 复查代理' }
+    }
+    if (-not $RouteState.SysProxyEnabled -and -not $RouteState.TunEnabled) {
+        return [PSCustomObject]@{ Level = 'Warn'; Title = '系统代理未开启'; Sub = '软件可能无法连上外网，点击右侧「一键自动修复」即可自动开启并连通'; Meta = $meta; CtaText = '⚡ 一键自动修复' }
+    }
+    if ($Diagnostic.Status -eq 'NoProbes') {
+        return [PSCustomObject]@{ Level = 'Info'; Title = '当前没有启用的检测对象'; Sub = $Diagnostic.Advice; Meta = $meta; CtaText = '⚡ 重新体检' }
+    }
+    if ($Diagnostic.NeedsRouteRepair) {
+        return [PSCustomObject]@{ Level = 'Err'; Title = '线路受限或连接异常 · 建议试线'; Sub = $Diagnostic.Advice; Meta = $meta; CtaText = '⚡ 一键试线修复' }
+    }
+    if ($Diagnostic.Status -eq 'ServiceIssue') {
+        return [PSCustomObject]@{ Level = 'Warn'; Title = '上游服务端异常 · 暂不盲目换线'; Sub = $Diagnostic.Advice; Meta = $meta; CtaText = '⚡ 仅刷新诊断' }
+    }
+    if ($Diagnostic.Status -eq 'PartialProbe') {
+        return [PSCustomObject]@{ Level = 'Info'; Title = '预览模式跳过部分自定义方法'; Sub = $Diagnostic.Advice; Meta = $meta; CtaText = '⚡ 完整体检修复' }
+    }
+    if ($Diagnostic.Status -eq 'Reachable' -and $Diagnostic.MaxElapsedMs -gt 1100) {
+        return [PSCustomObject]@{ Level = 'Warn'; Title = "网络可达但响应偏慢 ($($Diagnostic.MaxElapsedMs) ms)"; Sub = '当前线路延迟偏高，可一键测速并试选更快的可用节点'; Meta = $meta; CtaText = '⚡ 智能换更快线' }
+    }
+    if ($leakCount -gt 0) {
+        return [PSCustomObject]@{ Level = 'Warn'; Title = '端点可达 · 检测到直连流量'; Sub = '下方有守护软件命中了直连规则，可展开「路由透视」核对规则与代理链'; Meta = $meta; CtaText = '⚡ 一键刷新重连' }
+    }
+    if ($Diagnostic.Status -eq 'EndpointReachable') {
+        $extra = if ($otherProxyCount -gt 0) { '（另有部分连接经由其他代理组，可在路由透视核对）' } else { '' }
+        return [PSCustomObject]@{ Level = 'Info'; Title = '端点可达 · 软件内确认登录与模型'; Sub = "$($Diagnostic.Advice)$extra"; Meta = $meta; CtaText = '⚡ 刷新当前线路' }
+    }
+    return [PSCustomObject]@{ Level = 'Ok'; Title = '网络畅通 · 全部端点响应正常'; Sub = $Diagnostic.Advice; Meta = $meta; CtaText = '⚡ 一键刷新重连' }
+}
+
+function Get-QuickFixPlanPresentation($Plan) {
+    if ($null -eq $Plan) {
+        return [PSCustomObject]@{
+            Badge     = '待生成预演'
+            Tone      = 'Idle'
+            OneLiner  = '等待首次体检完成后自动生成修复预演'
+            ActionTxt = '未计算'
+            ProxyTxt  = '-'
+            DnsTxt    = '-'
+            ScopeTxt  = '-'
+            Advice    = ''
+        }
+    }
+    $actionTxt = switch ([string]$Plan.Action) {
+        'TestCandidates'   { '测速并试选最优候选节点' }
+        'RefreshCurrent'   { '保持当前线路并刷新重连' }
+        default            { '仅展示诊断，不改动节点' }
+    }
+    $tone = switch ([string]$Plan.Action) {
+        'TestCandidates'   { 'Coral' }
+        'RefreshCurrent'   { 'Sky' }
+        default            { 'Amber' }
+    }
+    $proxyTxt = if ($Plan.EnableSystemProxy) { '自动开启系统代理' } else { '保持现有代理模式' }
+    $dnsTxt   = if ($Plan.FlushDns) { '刷新本机 DNS 缓存' } else { '不刷新 DNS' }
+    $scopeTxt = switch ([string]$Plan.ConnectionScope) {
+        'Group'            { "清理「$($Plan.Group)」全组旧连接" }
+        'OwnedAppsInGroup' { '仅清理守护软件已归属旧连接' }
+        default            { '不清理现有连接' }
+    }
+    $steps = [Collections.Generic.List[string]]::new()
+    if ($Plan.EnableSystemProxy) { [void]$steps.Add('开系统代理') }
+    [void]$steps.Add($actionTxt)
+    if ($Plan.FlushDns) { [void]$steps.Add('清 DNS') }
+    if ($Plan.ConnectionScope -ne 'None') {
+        [void]$steps.Add($(if ($Plan.ConnectionScope -eq 'Group') { '清全组连接' } else { '仅清守护软件连接' }))
+    }
+    return [PSCustomObject]@{
+        Badge     = [string]$Plan.Action
+        Tone      = $tone
+        OneLiner  = "修复预演：$($steps -join ' → ')"
+        ActionTxt = $actionTxt
+        ProxyTxt  = $proxyTxt
+        DnsTxt    = $dnsTxt
+        ScopeTxt  = $scopeTxt
+        Advice    = [string]$Plan.Advice
+    }
+}
+
+function Get-RouteEvidenceSummary($Recognition) {
+    $routes = @($Recognition.RouteEvidence)
+    $selectedCnt = @($routes | Where-Object { $_.Evidence -in 'SocketOwner', 'ClashProcess' -and $_.Route -eq 'SelectedGroup' }).Count
+    $otherCnt    = @($routes | Where-Object { $_.Evidence -in 'SocketOwner', 'ClashProcess' -and $_.Route -eq 'OtherProxy' }).Count
+    $directCnt   = @($routes | Where-Object { $_.Evidence -in 'SocketOwner', 'ClashProcess' -and $_.Route -eq 'Direct' }).Count
+    $hintCnt     = [int]$Recognition.HostHintConns + [int]$Recognition.ProcessHintConns
+
+    $chipText = if (!$Recognition.ConnectionsAvailable) { '连接读取失败' }
+        elseif ($directCnt -gt 0) { "直连 $directCnt 条" }
+        elseif ($selectedCnt -gt 0 -and $otherCnt -gt 0) { "当前组 $selectedCnt · 他组 $otherCnt" }
+        elseif ($selectedCnt -gt 0) { "当前组 $selectedCnt 条" }
+        elseif ($otherCnt -gt 0) { "其他代理 $otherCnt 条" }
+        elseif ($hintCnt -gt 0) { "线索 $hintCnt 条" }
+        elseif ($Recognition.RunningCount -gt 0) { '运行中 · 空闲' }
+        else { '未运行' }
+
+    $chipTone = if (!$Recognition.ConnectionsAvailable) { 'Coral' }
+        elseif ($directCnt -gt 0 -or $otherCnt -gt 0) { 'Amber' }
+        elseif ($selectedCnt -gt 0) { 'Emerald' }
+        elseif ($hintCnt -gt 0) { 'Sky' }
+        else { 'Idle' }
+
+    $grouped = [ordered]@{}
+    foreach ($r in $routes) {
+        $routeLabel = switch ([string]$r.Route) {
+            'SelectedGroup' { '当前组' }
+            'OtherProxy'    { '其他代理' }
+            'Direct'        { '直连' }
+            default         { '未知' }
+        }
+        $evLabel = switch ([string]$r.Evidence) {
+            'SocketOwner'  { 'TCP归属' }
+            'ClashProcess' { '进程匹配' }
+            'HostHint'     { '域名线索' }
+            'ProcessHint'  { '同名线索' }
+            default        { [string]$r.Evidence }
+        }
+        $safePayload = if ([string]$r.Rule -match '^Process-?Path') { '' } else { [string]$r.RulePayload }
+        $ruleText = if ($safePayload) { "$($r.Rule)($safePayload)" } else { [string]$r.Rule }
+        $chainText = if ($r.Chains -and @($r.Chains).Count -gt 0) { (@($r.Chains) -join ' → ') } else { '-' }
+        $hostVal = if ($r.Host) { [string]$r.Host } else { '-' }
+        $ruleOut = if ($ruleText) { $ruleText } else { '-' }
+        $gKey = "$($r.Route)|$($r.Evidence)|$hostVal|$ruleOut|$chainText"
+        if ($grouped.Contains($gKey)) {
+            $grouped[$gKey].Count++
+        } else {
+            $grouped[$gKey] = [PSCustomObject]@{
+                AppId      = [string]$Recognition.AppId
+                AppName    = [string]$Recognition.Name
+                Route      = [string]$r.Route
+                RouteLabel = $routeLabel
+                Evidence   = [string]$r.Evidence
+                EvLabel    = $evLabel
+                Host       = $hostVal
+                RuleText   = $ruleOut
+                ChainText  = $chainText
+                Count      = 1
+            }
+        }
+    }
+    $rows = @(
+        foreach ($entry in ($grouped.Values | Select-Object -First 8)) {
+            $hostDisplay = if ($entry.Count -gt 1) { "$($entry.Host)  ×$($entry.Count)" } else { $entry.Host }
+            [PSCustomObject]@{
+                AppId       = $entry.AppId
+                AppName     = $entry.AppName
+                Route       = $entry.Route
+                RouteLabel  = $entry.RouteLabel
+                Evidence    = $entry.Evidence
+                EvLabel     = $entry.EvLabel
+                Host        = $entry.Host
+                HostDisplay = $hostDisplay
+                RuleText    = $entry.RuleText
+                ChainText   = $entry.ChainText
+                Count       = $entry.Count
+            }
+        }
+    )
+    return [PSCustomObject]@{
+        SelectedCount   = $selectedCnt
+        OtherProxyCount = $otherCnt
+        DirectCount     = $directCnt
+        HintCount       = $hintCnt
+        ChipText        = $chipText
+        ChipTone        = $chipTone
+        Rows            = $rows
+    }
+}
+
+function Format-RedactedDiagnosticReport($RouteState, $Diagnostic, $Plan, $RouteRows = @()) {
+    $lines = [Collections.Generic.List[string]]::new()
+    [void]$lines.Add('## AI 网络急救诊断摘要')
+    if ($RouteState) {
+        $pMode = if ($RouteState.TunEnabled) { 'TUN' } elseif ($RouteState.SysProxyEnabled) { "系统代理 ($($RouteState.Port))" } else { '未开代理' }
+        [void]$lines.Add("- 代理状态：$pMode | Clash 模式：$($RouteState.Mode) | 策略组：$($RouteState.Group) | 当前线路：$($RouteState.Current)")
+    }
+    if ($Diagnostic) {
+        $loc = if ($Diagnostic.ExitTrace) { "$($Diagnostic.ExitTrace.Loc)/$($Diagnostic.ExitTrace.Colo)" } else { '未获取' }
+        [void]$lines.Add("- 诊断状态：$($Diagnostic.Status) | 出口地区：$loc | 最慢耗时：$($Diagnostic.MaxElapsedMs) ms")
+        [void]$lines.Add("- 诊断建议：$($Diagnostic.Advice)")
+        if ($Diagnostic.Results -and @($Diagnostic.Results).Count -gt 0) {
+            [void]$lines.Add('')
+            [void]$lines.Add('### 端点探测')
+            foreach ($r in $Diagnostic.Results) {
+                $code = if ($null -ne $r.HttpStatus) { "HTTP $($r.HttpStatus)" } else { '-' }
+                [void]$lines.Add("- $($r.Name): $($r.Result) ($code, $($r.ElapsedMs) ms) - $($r.Summary)")
+            }
+        }
+    }
+    if ($Plan) {
+        $pp = Get-QuickFixPlanPresentation $Plan
+        [void]$lines.Add('')
+        [void]$lines.Add("### 修复预演 ($($Plan.Action))")
+        [void]$lines.Add("- $($pp.OneLiner)")
+    }
+    $safeRows = @($RouteRows | Select-Object -First 12)
+    if ($safeRows.Count -gt 0) {
+        [void]$lines.Add('')
+        [void]$lines.Add('### 活跃路由快照（已脱敏）')
+        foreach ($row in $safeRows) {
+            [void]$lines.Add("- [$($row.AppName)] $($row.RouteLabel)($($row.EvLabel)) | $($row.Host) | $($row.RuleText) | $($row.ChainText)")
+        }
+    }
+    $raw = $lines -join "`r`n"
+    return ($raw -replace '(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}', '$1.*.*')
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 # ======================== 命令行模式入口 ========================
@@ -1464,46 +1755,70 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="AI 网络急救"
-        Width="560" SizeToContent="Height"
+        Width="616" SizeToContent="Height"
         WindowStartupLocation="CenterScreen"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         ResizeMode="CanMinimize" AllowDrop="True"
         FontFamily="Microsoft YaHei UI" FontSize="13"
         SnapsToDevicePixels="True" UseLayoutRounding="True">
     <Window.Resources>
-        <!-- Hero Giant Primary Pill Button -->
+        <!-- Dark Minimal ScrollBar -->
+        <Style TargetType="ScrollBar">
+            <Setter Property="Width" Value="6"/>
+            <Setter Property="MinWidth" Value="6"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Grid Background="Transparent" Margin="2,2,0,2">
+                            <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                <Track.Thumb>
+                                    <Thumb>
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border x:Name="thumbBd" Background="#24334A" CornerRadius="3"/>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="thumbBd" Property="Background" Value="#3B5378"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Refined High-Contrast Signal CTA (No neon rainbow glow) -->
         <Style x:Key="BtnHero" TargetType="Button">
-            <Setter Property="Foreground" Value="#FFFFFF"/>
-            <Setter Property="FontSize" Value="14.5"/>
-            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Background" Value="#0284C7"/>
+            <Setter Property="Foreground" Value="#F8FAFC"/>
+            <Setter Property="BorderBrush" Value="#38BDF8"/>
+            <Setter Property="FontSize" Value="13.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" CornerRadius="12" Padding="22,11" BorderThickness="1" BorderBrush="#7DD3FC">
-                            <Border.Background>
-                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                                    <GradientStop Color="#0EA5E9" Offset="0"/>
-                                    <GradientStop Color="#10B981" Offset="1"/>
-                                </LinearGradientBrush>
-                            </Border.Background>
-                            <Border.Effect>
-                                <DropShadowEffect Color="#0EA5E9" BlurRadius="18" ShadowDepth="0" Opacity="0.35"/>
-                            </Border.Effect>
+                        <Border x:Name="bd" CornerRadius="10" Padding="18,9" BorderThickness="1"
+                                Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.92"/>
-                                <Setter TargetName="bd" Property="BorderBrush" Value="#BAE6FD"/>
+                                <Setter TargetName="bd" Property="Background" Value="#0EA5E9"/>
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#7DD3FC"/>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.82"/>
+                                <Setter TargetName="bd" Property="Background" Value="#0369A1"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Background" Value="#1E293B"/>
-                                <Setter TargetName="bd" Property="BorderBrush" Value="#334155"/>
-                                <Setter TargetName="bd" Property="Effect" Value="{x:Null}"/>
+                                <Setter TargetName="bd" Property="Background" Value="#162030"/>
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#25344D"/>
                                 <Setter Property="Foreground" Value="#64748B"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
@@ -1512,14 +1827,14 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
             </Setter>
         </Style>
 
-        <!-- Soft Pill Button -->
+        <!-- Secondary Surface Pill Button -->
         <Style x:Key="BtnPill" TargetType="Button">
-            <Setter Property="Background" Value="#182232"/>
+            <Setter Property="Background" Value="#141D2B"/>
             <Setter Property="Foreground" Value="#CBD5E1"/>
-            <Setter Property="BorderBrush" Value="#263348"/>
+            <Setter Property="BorderBrush" Value="#243247"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="FontSize" Value="12"/>
-            <Setter Property="Padding" Value="12,6"/>
+            <Setter Property="Padding" Value="11,5"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -1532,15 +1847,67 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#223047"/>
-                                <Setter TargetName="bd" Property="BorderBrush" Value="#3B4F6B"/>
+                                <Setter TargetName="bd" Property="Background" Value="#1C283B"/>
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#364B6B"/>
                                 <Setter Property="Foreground" Value="#F8FAFC"/>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#131B28"/>
+                                <Setter TargetName="bd" Property="Background" Value="#0F1622"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Quiet Inline Link Button -->
+        <Style x:Key="BtnGhost" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#7DD3FC"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Padding" Value="6,2"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#132236"/>
+                                <Setter Property="Foreground" Value="#BAE6FD"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Drawer Segmented Tab Button -->
+        <Style x:Key="BtnTab" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#94A3B8"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Padding" Value="12,5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Foreground" Value="#F1F5F9"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -1563,7 +1930,7 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#1E293B"/>
+                                <Setter TargetName="bd" Property="Background" Value="#1A2538"/>
                                 <Setter Property="Foreground" Value="#F8FAFC"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
@@ -1572,20 +1939,20 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
             </Setter>
         </Style>
 
-        <!-- Modern iOS Pill Toggle Switch -->
+        <!-- Compact Pill Toggle Switch -->
         <Style x:Key="PillToggle" TargetType="CheckBox">
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="CheckBox">
-                        <Border x:Name="track" Width="38" Height="21" CornerRadius="10.5"
-                                Background="#1E293B" BorderBrush="#334155" BorderThickness="1">
-                            <Ellipse x:Name="thumb" Width="15" Height="15" Fill="#94A3B8"
+                        <Border x:Name="track" Width="36" Height="20" CornerRadius="10"
+                                Background="#1A2434" BorderBrush="#2D3D56" BorderThickness="1">
+                            <Ellipse x:Name="thumb" Width="14" Height="14" Fill="#94A3B8"
                                      HorizontalAlignment="Left" Margin="2,0,0,0"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="track" Property="Background" Value="#10B981"/>
+                                <Setter TargetName="track" Property="Background" Value="#059669"/>
                                 <Setter TargetName="track" Property="BorderBrush" Value="#34D399"/>
                                 <Setter TargetName="thumb" Property="Fill" Value="#FFFFFF"/>
                                 <Setter TargetName="thumb" Property="HorizontalAlignment" Value="Right"/>
@@ -1602,9 +1969,9 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
 
         <!-- Dark ComboBox -->
         <Style TargetType="ComboBoxItem">
-            <Setter Property="Background" Value="#141C28"/>
+            <Setter Property="Background" Value="#111824"/>
             <Setter Property="Foreground" Value="#E2E8F0"/>
-            <Setter Property="Padding" Value="12,8"/>
+            <Setter Property="Padding" Value="12,7"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ComboBoxItem">
@@ -1613,11 +1980,11 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsHighlighted" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#1F2D42"/>
+                                <Setter TargetName="bd" Property="Background" Value="#1B283C"/>
                                 <Setter Property="Foreground" Value="#38BDF8"/>
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#192538"/>
+                                <Setter TargetName="bd" Property="Background" Value="#162233"/>
                                 <Setter Property="FontWeight" Value="SemiBold"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
@@ -1637,7 +2004,7 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                                           Focusable="False" ClickMode="Press" Cursor="Hand">
                                 <ToggleButton.Template>
                                     <ControlTemplate TargetType="ToggleButton">
-                                        <Border x:Name="bd" Background="#0D131D" BorderBrush="#243145" BorderThickness="1" CornerRadius="8">
+                                        <Border x:Name="bd" Background="#0A0F18" BorderBrush="#212E42" BorderThickness="1" CornerRadius="8">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*"/>
@@ -1649,16 +2016,16 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                                         </Border>
                                         <ControlTemplate.Triggers>
                                             <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="bd" Property="BorderBrush" Value="#3B5170"/>
+                                                <Setter TargetName="bd" Property="BorderBrush" Value="#364B6B"/>
                                             </Trigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>
                                 </ToggleButton.Template>
                             </ToggleButton>
                             <ContentPresenter IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}"
-                                              Margin="12,0,28,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                                              Margin="11,0,28,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
                             <Popup Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
-                                <Border Background="#141C28" BorderBrush="#2E3F59" BorderThickness="1" CornerRadius="10" Margin="0,4,0,0"
+                                <Border Background="#111824" BorderBrush="#2C3D57" BorderThickness="1" CornerRadius="10" Margin="0,4,0,0"
                                         MinWidth="{TemplateBinding ActualWidth}" MaxHeight="310" Padding="4">
                                     <ScrollViewer SnapsToDevicePixels="True">
                                         <StackPanel IsItemsHost="True"/>
@@ -1672,27 +2039,27 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
         </Style>
     </Window.Resources>
 
-    <!-- Outer Rounded Window Shell with Soft Shadow -->
-    <Border Margin="12" CornerRadius="16" Background="#0B0F17" BorderBrush="#222E42" BorderThickness="1">
+    <!-- Outer Nocturnal Console Shell -->
+    <Border Margin="12" CornerRadius="16" Background="#090D14" BorderBrush="#1E2B3E" BorderThickness="1">
         <Border.Effect>
-            <DropShadowEffect Color="#000000" BlurRadius="22" ShadowDepth="4" Opacity="0.65"/>
+            <DropShadowEffect Color="#000000" BlurRadius="20" ShadowDepth="4" Opacity="0.6"/>
         </Border.Effect>
 
-        <StackPanel Margin="20,14,20,18">
-            <!-- 1. Custom Sleek Header Bar (Draggable) -->
-            <Grid x:Name="TitleBar" Background="Transparent" Margin="0,0,0,14">
+        <StackPanel Margin="20,14,20,16">
+            <!-- 1. Header Bar -->
+            <Grid x:Name="TitleBar" Background="Transparent" Margin="0,0,0,12">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border Width="26" Height="26" CornerRadius="7" Background="#122436" BorderBrush="#1E3A5F" BorderThickness="1" Margin="0,0,9,0">
-                        <Path Data="M 3,13 L 8,13 L 10.5,7 L 14,18 L 16.5,12 L 22,12" Stroke="#34D399" StrokeThickness="2"
+                    <Border Width="26" Height="26" CornerRadius="7" Background="#0E1D2F" BorderBrush="#1D3A5B" BorderThickness="1" Margin="0,0,9,0">
+                        <Path Data="M 3,13 L 8,13 L 10.5,7 L 14,18 L 16.5,12 L 22,12" Stroke="#38BDF8" StrokeThickness="1.9"
                               StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <TextBlock Text="AI 网络急救" FontSize="14.5" FontWeight="SemiBold" Foreground="#F1F5F9" VerticalAlignment="Center"/>
-                    <Border Background="#131C2B" BorderBrush="#233044" BorderThickness="1" CornerRadius="6" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                        <TextBlock x:Name="TopEnvBadge" Text="正在连接 Clash..." FontSize="11" Foreground="#94A3B8"/>
+                    <Border Background="#101722" BorderBrush="#1E2B3E" BorderThickness="1" CornerRadius="6" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="TopEnvBadge" Text="正在连接 Clash..." FontSize="11" Foreground="#94A3B8" FontFamily="Consolas, Microsoft YaHei UI"/>
                     </Border>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal">
@@ -1701,14 +2068,8 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                 </StackPanel>
             </Grid>
 
-            <!-- 2. HERO STATUS & 1-CLICK RESCUE CARD -->
-            <Border x:Name="HeroCard" CornerRadius="14" Padding="18,16" Margin="0,0,0,12" BorderThickness="1" BorderBrush="#1D443E">
-                <Border.Background>
-                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                        <GradientStop x:Name="HeroGrad1" Color="#0F2926" Offset="0"/>
-                        <GradientStop x:Name="HeroGrad2" Color="#111927" Offset="1"/>
-                    </LinearGradientBrush>
-                </Border.Background>
+            <!-- 2. HERO TELEMETRY & RESCUE CARD -->
+            <Border x:Name="HeroCard" CornerRadius="12" Padding="16,14" Margin="0,0,0,8" BorderThickness="1" BorderBrush="#1C3952" Background="#0F1826">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
@@ -1716,24 +2077,43 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
-                    <!-- Glowing Status Orb -->
-                    <Border x:Name="HeroOrb" Width="46" Height="46" CornerRadius="23" Background="#12382F" BorderBrush="#10B981" BorderThickness="1.5" Margin="0,0,14,0" VerticalAlignment="Center">
-                        <TextBlock x:Name="HeroOrbIcon" Text="✓" FontSize="21" FontWeight="Bold" Foreground="#34D399" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <!-- Semantic Status Ring -->
+                    <Border x:Name="HeroOrb" Width="42" Height="42" CornerRadius="21" Background="#10293E" BorderBrush="#38BDF8" BorderThickness="1.5" Margin="0,0,14,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="HeroOrbIcon" Text="◎" FontSize="19" FontWeight="Bold" Foreground="#38BDF8" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
 
-                    <!-- Plain-Language Status Headline & Subtitle -->
+                    <!-- Semantic Headline + Plain Advice + Tabular Meta -->
                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,14,0">
-                        <TextBlock x:Name="HeroTitle" Text="正在检测网络状况..." FontSize="17.5" FontWeight="Bold" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis"/>
-                        <TextBlock x:Name="HeroSub" Text="稍等片刻，正在验证守护软件的连通性" FontSize="12" Foreground="#94A3B8" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="HeroTitle" Text="正在检测网络状况..." FontSize="16" FontWeight="Bold" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="HeroSub" Text="正在验证守护软件的匿名端点与真实路由归属" FontSize="12" Foreground="#94A3B8" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="HeroMeta" Text="等待 Clash 状态..." FontSize="11" Foreground="#64748B" FontFamily="Consolas, Microsoft YaHei UI" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
 
-                    <!-- THE ONE FOOLPROOF BUTTON -->
-                    <Button x:Name="QuickFixBtn" Grid.Column="2" Content="⚡ 一键自动修复" Style="{StaticResource BtnHero}" VerticalAlignment="Center"/>
+                    <!-- Primary Action + Read-Only Dry-Run Link -->
+                    <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right">
+                        <Button x:Name="QuickFixBtn" Content="⚡ 一键自动修复" Style="{StaticResource BtnHero}" MinWidth="136"/>
+                        <Button x:Name="PlanLinkBtn" Content="只读预演方案" Style="{StaticResource BtnGhost}" Margin="0,4,0,0" HorizontalAlignment="Center"
+                                ToolTip="执行只读 Plan 预演，不修改系统代理、DNS 或线路"/>
+                    </StackPanel>
                 </Grid>
             </Border>
 
-            <!-- 3. INSTANT ROUTE BAR (Select = Switch Immediately!) -->
-            <Border Background="#121824" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="11" Padding="12,9" Margin="0,0,0,14">
+            <!-- 2.5 TRANSPARENT PLAN STRIP (Whisper-quiet preview of what QuickFix will do) -->
+            <Border x:Name="PlanStrip" Background="#0D131E" BorderBrush="#1A2538" BorderThickness="1" CornerRadius="9" Padding="11,6" Margin="0,0,0,11">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="PlanDot" Width="7" Height="7" CornerRadius="3.5" Background="#38BDF8" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBlock x:Name="PlanStripText" Grid.Column="1" Text="修复预演：等待体检完成..." FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                    <Button x:Name="OpenPlanTabBtn" Grid.Column="2" Content="查看明细 ›" Style="{StaticResource BtnGhost}" Padding="6,1" Margin="6,0,0,0"/>
+                </Grid>
+            </Border>
+
+            <!-- 3. ROUTE CONTROL BAR -->
+            <Border Background="#101722" BorderBrush="#1D293D" BorderThickness="1" CornerRadius="10" Padding="11,8" Margin="0,0,0,13">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
@@ -1741,15 +2121,15 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <TextBlock Text="当前线路" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" Margin="2,0,10,0"/>
-                    <ComboBox x:Name="NodesCombo" Grid.Column="1" Style="{StaticResource DarkCombo}" Height="32" Margin="0,0,8,0"
+                    <TextBlock Text="当前线路" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" Margin="2,0,9,0"/>
+                    <ComboBox x:Name="NodesCombo" Grid.Column="1" Style="{StaticResource DarkCombo}" Height="31" Margin="0,0,8,0"
                               ToolTip="直接选择任意节点即可立即切换并自动重连"/>
-                    <Button x:Name="SpeedBtn" Grid.Column="2" Content="测速排序" Style="{StaticResource BtnPill}" Height="32" Margin="0,0,6,0" ToolTip="并发测出全部节点延迟并从快到慢排序"/>
-                    <Button x:Name="ReconnectBtn" Grid.Column="3" Content="刷新重连" Style="{StaticResource BtnPill}" Height="32" ToolTip="不换节点，仅断开卡死的旧连接"/>
+                    <Button x:Name="SpeedBtn" Grid.Column="2" Content="测速排序" Style="{StaticResource BtnPill}" Height="31" Margin="0,0,6,0" ToolTip="并发测出全部手动组节点延迟并排序"/>
+                    <Button x:Name="ReconnectBtn" Grid.Column="3" Content="刷新重连" Style="{StaticResource BtnPill}" Height="31" ToolTip="不换节点，仅清理旧连接并刷新 DNS"/>
                 </Grid>
             </Border>
 
-            <!-- 4. VISUAL APP CARDS SECTION -->
+            <!-- 4. GUARDED APPS HEADER -->
             <Grid Margin="2,0,2,8">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
@@ -1757,20 +2137,20 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                 </Grid.ColumnDefinitions>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="守护中的软件" FontSize="13.5" FontWeight="SemiBold" Foreground="#E2E8F0"/>
-                    <TextBlock Text="（可把桌面图标直接拖进来）" FontSize="11.5" Foreground="#64748B" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                    <TextBlock Text="（可拖入桌面快捷方式 · 点击路由标签看真实链路）" FontSize="11" Foreground="#64748B" VerticalAlignment="Center" Margin="7,0,0,0"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal">
-                    <Button x:Name="ScanBtn" Content="✦ 自动发现软件" Style="{StaticResource BtnPill}" Padding="11,5" Margin="0,0,6,0"/>
-                    <Button x:Name="ImportBtn" Content="＋ 手动添加" Style="{StaticResource BtnPill}" Padding="11,5"/>
+                    <Button x:Name="ScanBtn" Content="✦ 自动发现" Style="{StaticResource BtnPill}" Padding="10,4" Margin="0,0,6,0"/>
+                    <Button x:Name="ImportBtn" Content="＋ 添加" Style="{StaticResource BtnPill}" Padding="10,4"/>
                 </StackPanel>
             </Grid>
 
-            <!-- Scrollable App Cards List -->
-            <ScrollViewer MaxHeight="245" VerticalScrollBarVisibility="Auto" Margin="0,0,0,10">
+            <!-- App Cards -->
+            <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto" Margin="0,0,0,10">
                 <ItemsControl x:Name="AppCardsControl">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
-                            <Border Background="#121824" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="11" Padding="12,10" Margin="0,0,0,8">
+                            <Border Background="#101722" BorderBrush="#1D293D" BorderThickness="1" CornerRadius="10" Padding="12,9" Margin="0,0,0,7">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
@@ -1780,40 +2160,51 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
 
-                                    <!-- Real App Icon or Monogram Avatar -->
-                                    <Grid Width="36" Height="36" Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <Border CornerRadius="9" Background="{Binding AvatarBg}" BorderBrush="#283548" BorderThickness="1">
-                                            <TextBlock Text="{Binding Monogram}" FontSize="15" FontWeight="Bold" Foreground="#E2E8F0"
+                                    <!-- Real App Icon -->
+                                    <Grid Width="36" Height="36" Margin="0,0,11,0" VerticalAlignment="Center">
+                                        <Border CornerRadius="8" Background="{Binding AvatarBg}" BorderBrush="#26344B" BorderThickness="1">
+                                            <TextBlock Text="{Binding Monogram}" FontSize="14.5" FontWeight="Bold" Foreground="#E2E8F0"
                                                        HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="{Binding MonogramVis}"/>
                                         </Border>
-                                        <Image Source="{Binding IconSource}" Width="28" Height="28" Stretch="Uniform"
+                                        <Image Source="{Binding IconSource}" Width="26" Height="26" Stretch="Uniform"
                                                RenderOptions.BitmapScalingMode="HighQuality" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                     </Grid>
 
-                                    <!-- App Name & Human-Readable Traffic Subtitle -->
+                                    <!-- App Name + Live Route Attribution Chip + Human Subtitle -->
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
-                                        <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" Foreground="#F1F5F9" TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock Text="{Binding Subtitle}" FontSize="11.5" Foreground="{Binding SubtitleColor}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" Foreground="#F1F5F9" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                            <Button Tag="{Binding RouteChipTag}" Cursor="Hand" Margin="8,0,0,0" VerticalAlignment="Center" ToolTip="点击展开路由透视查看该软件的实时规则与代理链">
+                                                <Button.Template>
+                                                    <ControlTemplate TargetType="Button">
+                                                        <Border Background="{Binding RouteChipBg}" BorderBrush="{Binding RouteChipBd}" BorderThickness="1" CornerRadius="5" Padding="6,1">
+                                                            <TextBlock Text="{Binding RouteChipText}" FontSize="10.5" Foreground="{Binding RouteChipFg}" FontFamily="Consolas, Microsoft YaHei UI"/>
+                                                        </Border>
+                                                    </ControlTemplate>
+                                                </Button.Template>
+                                            </Button>
+                                        </StackPanel>
+                                        <TextBlock Text="{Binding Subtitle}" FontSize="11.5" Foreground="{Binding SubtitleColor}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
                                     </StackPanel>
 
-                                    <!-- Status Pill Badge (Click to edit probe URL) -->
-                                    <Button Grid.Column="2" Tag="{Binding AppId}" Cursor="Hand" VerticalAlignment="Center" Margin="0,0,12,0"
-                                            ToolTip="点击可自定义该软件的检测网址">
+                                    <!-- Semantic Probe Pill (Click to edit probe URL) -->
+                                    <Button Grid.Column="2" Tag="{Binding ProbeBtnTag}" Cursor="Hand" VerticalAlignment="Center" Margin="0,0,11,0"
+                                            ToolTip="{Binding PillTooltip}">
                                         <Button.Template>
                                             <ControlTemplate TargetType="Button">
-                                                <Border Background="{Binding PillBg}" BorderBrush="{Binding PillBorder}" BorderThickness="1" CornerRadius="8" Padding="9,4">
-                                                    <TextBlock Text="{Binding PillText}" FontSize="11.5" FontWeight="SemiBold" Foreground="{Binding PillFg}"/>
+                                                <Border Background="{Binding PillBg}" BorderBrush="{Binding PillBorder}" BorderThickness="1" CornerRadius="7" Padding="9,4">
+                                                    <TextBlock Text="{Binding PillText}" FontSize="11.5" FontWeight="SemiBold" Foreground="{Binding PillFg}" FontFamily="Consolas, Microsoft YaHei UI"/>
                                                 </Border>
                                             </ControlTemplate>
                                         </Button.Template>
                                     </Button>
 
-                                    <!-- iOS Toggle Switch -->
+                                    <!-- Toggle Switch -->
                                     <CheckBox Grid.Column="3" Style="{StaticResource PillToggle}" IsChecked="{Binding Enabled, Mode=TwoWay}"
-                                              Tag="{Binding AppId}" VerticalAlignment="Center" Margin="0,0,8,0" ToolTip="开启/暂停守护该软件"/>
+                                              Tag="{Binding AppId}" VerticalAlignment="Center" Margin="0,0,7,0" ToolTip="开启/暂停守护该软件"/>
 
-                                    <!-- Subtle Remove Button -->
-                                    <Button Grid.Column="4" Content="✕" Tag="{Binding AppId}" Style="{StaticResource BtnWindowCtrl}"
+                                    <!-- Remove Button -->
+                                    <Button Grid.Column="4" Content="✕" Tag="{Binding RemoveBtnTag}" Style="{StaticResource BtnWindowCtrl}"
                                             Width="24" Height="24" FontSize="11" Foreground="#475569" VerticalAlignment="Center" ToolTip="从列表移除"/>
                                 </Grid>
                             </Border>
@@ -1822,45 +2213,151 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                 </ItemsControl>
             </ScrollViewer>
 
-            <!-- 5. QUIET FOOTER & COLLAPSIBLE GEEK DRAWER -->
+            <!-- 5. FOOTER & 3-TAB INSPECTOR DRAWER -->
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <Button x:Name="DrawerToggleBtn" Content="更多工具与诊断日志 ▾" Style="{StaticResource BtnPill}" Background="Transparent" BorderThickness="0" Padding="6,4" Foreground="#64748B"/>
+                <Button x:Name="DrawerToggleBtn" Content="路由透视 · 预演 · 工具 ▾" Style="{StaticResource BtnPill}" Background="Transparent" BorderThickness="0" Padding="6,4" Foreground="#94A3B8"/>
                 <StackPanel Grid.Column="2" Orientation="Horizontal">
-                    <Button x:Name="CheckBtn" Content="重新体检" Style="{StaticResource BtnPill}" Padding="10,4" Margin="0,0,6,0"/>
+                    <Button x:Name="CheckBtn" Content="重新体检" Style="{StaticResource BtnPill}" Padding="10,4" Margin="0,0,6,0" ToolTip="快捷键 F5"/>
                     <Button x:Name="EnvCmdBtn" Content="复制终端代理" Style="{StaticResource BtnPill}" Padding="10,4"/>
                 </StackPanel>
             </Grid>
 
-            <!-- Collapsible Advanced Drawer (Hidden by default for zero clutter!) -->
-            <Border x:Name="AdvancedDrawer" Visibility="Collapsed" Background="#080B11" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="11" Padding="12,10" Margin="0,10,0,0">
+            <!-- Collapsible 3-Tab Telemetry Inspector Drawer -->
+            <Border x:Name="AdvancedDrawer" Visibility="Collapsed" Background="#0C111B" BorderBrush="#1E2B3E" BorderThickness="1" CornerRadius="11" Padding="12,10" Margin="0,10,0,0">
                 <StackPanel>
-                    <Grid Margin="0,0,0,8">
+                    <!-- Tab Header Bar -->
+                    <Grid Margin="0,0,0,9">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="125"/>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="策略组:" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                        <ComboBox x:Name="GroupCombo" Grid.Column="1" Style="{StaticResource DarkCombo}" Height="28" Margin="0,0,8,0"/>
-                        <Button x:Name="ModeBtn" Grid.Column="2" Content="切为全局" Style="{StaticResource BtnPill}" Padding="10,4" Margin="0,0,10,0"/>
-                        <CheckBox x:Name="CleanAllCheck" Grid.Column="3" Content="重连清全组连接" IsChecked="True" Foreground="#94A3B8" FontSize="12" VerticalAlignment="Center"/>
-                        <Button x:Name="DnsBtn" Grid.Column="4" Content="清 DNS" Style="{StaticResource BtnPill}" Padding="9,4" Margin="0,0,6,0"/>
-                        <Button x:Name="CopyBtn" Grid.Column="5" Content="复制报告" Style="{StaticResource BtnPill}" Padding="9,4"/>
+                        <Border Background="#070A10" BorderBrush="#1A2538" BorderThickness="1" CornerRadius="8" Padding="2">
+                            <StackPanel Orientation="Horizontal">
+                                <Button x:Name="TabRoutesBtn" Content="路由透视" Style="{StaticResource BtnTab}"/>
+                                <Button x:Name="TabPlanBtn" Content="修复预演" Style="{StaticResource BtnTab}"/>
+                                <Button x:Name="TabToolsBtn" Content="工具与日志" Style="{StaticResource BtnTab}"/>
+                            </StackPanel>
+                        </Border>
+                        <TextBlock x:Name="DrawerHintText" Grid.Column="2" Text="实时连接归属已脱敏" FontSize="11" Foreground="#64748B" VerticalAlignment="Center"/>
                     </Grid>
-                    <Border Background="#05070B" BorderBrush="#161F2E" BorderThickness="1" CornerRadius="7" Padding="9,7" Height="86">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                            <TextBox x:Name="LogConsole" Background="Transparent" BorderThickness="0" Foreground="#94A3B8"
-                                     FontFamily="Consolas, Microsoft YaHei UI" FontSize="11.5" IsReadOnly="True" TextWrapping="Wrap"/>
-                        </ScrollViewer>
-                    </Border>
+
+                    <!-- TAB 1: LIVE ROUTE ATTRIBUTION INSPECTOR -->
+                    <StackPanel x:Name="PanelRoutes" Visibility="Visible">
+                        <Grid Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="RoutesStatusText" Text="等待读取 Clash 活跃连接快照..." FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center"/>
+                            <Button x:Name="RefreshRoutesBtn" Grid.Column="1" Content="刷新连接快照" Style="{StaticResource BtnPill}" Padding="9,3" FontSize="11.5"/>
+                        </Grid>
+                        <Border Background="#070A10" BorderBrush="#182233" BorderThickness="1" CornerRadius="8" Padding="8,6">
+                            <Grid>
+                                <TextBlock x:Name="RoutesEmptyText" Text="当前守护软件暂无活跃连接（软件空闲时允许为空）" FontSize="11.5" Foreground="#64748B"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,18" Visibility="Collapsed"/>
+                                <ScrollViewer MaxHeight="146" VerticalScrollBarVisibility="Auto">
+                                    <ItemsControl x:Name="RoutesListControl">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border BorderBrush="#141E2E" BorderThickness="0,0,0,1" Padding="2,5">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="86"/>
+                                                            <ColumnDefinition Width="64"/>
+                                                            <ColumnDefinition Width="62"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock Text="{Binding AppName}" FontSize="11.5" FontWeight="SemiBold" Foreground="#E2E8F0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                                        <Border Grid.Column="1" Background="{Binding RouteBg}" BorderBrush="{Binding RouteBd}" BorderThickness="1" CornerRadius="4" Padding="5,1" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding RouteLabel}" FontSize="10.5" Foreground="{Binding RouteFg}"/>
+                                                        </Border>
+                                                        <TextBlock Grid.Column="2" Text="{Binding EvLabel}" FontSize="10.5" Foreground="#64748B" VerticalAlignment="Center"/>
+                                                        <StackPanel Grid.Column="3" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding HostDisplay}" FontSize="11" Foreground="#CBD5E1" FontFamily="Consolas, Microsoft YaHei UI" TextTrimming="CharacterEllipsis"/>
+                                                            <TextBlock Text="{Binding RuleAndChain}" FontSize="10.5" Foreground="#64748B" FontFamily="Consolas, Microsoft YaHei UI" TextTrimming="CharacterEllipsis"/>
+                                                        </StackPanel>
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </Grid>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- TAB 2: READ-ONLY REPAIR PLAN PREVIEW -->
+                    <StackPanel x:Name="PanelPlan" Visibility="Collapsed">
+                        <UniformGrid Columns="2" Margin="0,0,0,8">
+                            <Border Background="#070A10" BorderBrush="#182233" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,0,4,6">
+                                <StackPanel>
+                                    <TextBlock Text="计划动作 (Action)" FontSize="10.5" Foreground="#64748B"/>
+                                    <TextBlock x:Name="PlanActionVal" Text="-" FontSize="12.5" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#070A10" BorderBrush="#182233" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="4,0,0,6">
+                                <StackPanel>
+                                    <TextBlock Text="连接清理范围 (ConnectionScope)" FontSize="10.5" Foreground="#64748B"/>
+                                    <TextBlock x:Name="PlanScopeVal" Text="-" FontSize="12.5" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#070A10" BorderBrush="#182233" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,0,4,0">
+                                <StackPanel>
+                                    <TextBlock Text="系统代理 (EnableSystemProxy)" FontSize="10.5" Foreground="#64748B"/>
+                                    <TextBlock x:Name="PlanProxyVal" Text="-" FontSize="12" Foreground="#CBD5E1" Margin="0,3,0,0"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="#070A10" BorderBrush="#182233" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="4,0,0,0">
+                                <StackPanel>
+                                    <TextBlock Text="本机 DNS (FlushDns)" FontSize="10.5" Foreground="#64748B"/>
+                                    <TextBlock x:Name="PlanDnsVal" Text="-" FontSize="12" Foreground="#CBD5E1" Margin="0,3,0,0"/>
+                                </StackPanel>
+                            </Border>
+                        </UniformGrid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="PlanAdviceVal" Text="只读预演仅发 GET/HEAD 与内置匿名探针，不改动任何代理设置。" FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,10,0"/>
+                            <Button x:Name="RefreshPlanBtn" Grid.Column="1" Content="重新预演" Style="{StaticResource BtnPill}" Padding="10,4" Margin="0,0,6,0"/>
+                            <Button x:Name="ExecutePlanBtn" Grid.Column="2" Content="按此执行" Style="{StaticResource BtnHero}" Padding="12,5" FontSize="12"/>
+                        </Grid>
+                    </StackPanel>
+
+                    <!-- TAB 3: TOOLS & LOGS -->
+                    <StackPanel x:Name="PanelTools" Visibility="Collapsed">
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="136"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="策略组:" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <ComboBox x:Name="GroupCombo" Grid.Column="1" Style="{StaticResource DarkCombo}" Height="28" Margin="0,0,8,0"/>
+                            <Button x:Name="ModeBtn" Grid.Column="2" Content="切为全局" Style="{StaticResource BtnPill}" Padding="10,4" Margin="0,0,10,0"/>
+                            <CheckBox x:Name="CleanAllCheck" Grid.Column="3" Content="清全组连接" IsChecked="True" Foreground="#94A3B8" FontSize="12" VerticalAlignment="Center"
+                                      ToolTip="勾选：清理整个策略组旧连接；取消：仅清理已确认归属的守护软件连接"/>
+                            <Button x:Name="DnsBtn" Grid.Column="4" Content="清 DNS" Style="{StaticResource BtnPill}" Padding="9,4" Margin="0,0,6,0"/>
+                            <Button x:Name="CopyBtn" Grid.Column="5" Content="复制报告" Style="{StaticResource BtnPill}" Padding="9,4" ToolTip="快捷键 Ctrl+Shift+C（自动脱敏 IP）"/>
+                        </Grid>
+                        <Border Background="#06090F" BorderBrush="#182233" BorderThickness="1" CornerRadius="7" Padding="9,7" Height="106">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                <TextBox x:Name="LogConsole" Background="Transparent" BorderThickness="0" Foreground="#94A3B8"
+                                         FontFamily="Consolas, Microsoft YaHei UI" FontSize="11.5" IsReadOnly="True" TextWrapping="Wrap"/>
+                            </ScrollViewer>
+                        </Border>
+                    </StackPanel>
                 </StackPanel>
             </Border>
         </StackPanel>
@@ -1877,58 +2374,137 @@ if (Test-Path -LiteralPath $iconFile) {
 }
 
 # Controls
-$titleBar         = $window.FindName('TitleBar')
-$minBtn           = $window.FindName('MinBtn')
-$closeBtn         = $window.FindName('CloseBtn')
-$topEnvBadge      = $window.FindName('TopEnvBadge')
-$heroCard         = $window.FindName('HeroCard')
-$heroGrad1        = $window.FindName('HeroGrad1')
-$heroGrad2        = $window.FindName('HeroGrad2')
-$heroOrb          = $window.FindName('HeroOrb')
-$heroOrbIcon      = $window.FindName('HeroOrbIcon')
-$heroTitle        = $window.FindName('HeroTitle')
-$heroSub          = $window.FindName('HeroSub')
-$quickFixBtn      = $window.FindName('QuickFixBtn')
-$nodesCombo       = $window.FindName('NodesCombo')
-$speedBtn         = $window.FindName('SpeedBtn')
-$reconnectBtn     = $window.FindName('ReconnectBtn')
-$scanBtn          = $window.FindName('ScanBtn')
-$importBtn        = $window.FindName('ImportBtn')
-$appCardsControl  = $window.FindName('AppCardsControl')
-$drawerToggleBtn  = $window.FindName('DrawerToggleBtn')
-$checkBtn         = $window.FindName('CheckBtn')
-$envCmdBtn        = $window.FindName('EnvCmdBtn')
-$advancedDrawer   = $window.FindName('AdvancedDrawer')
-$groupCombo       = $window.FindName('GroupCombo')
-$modeBtn          = $window.FindName('ModeBtn')
-$cleanAllCheck    = $window.FindName('CleanAllCheck')
-$dnsBtn           = $window.FindName('DnsBtn')
-$copyBtn          = $window.FindName('CopyBtn')
-$logConsole       = $window.FindName('LogConsole')
+$titleBar          = $window.FindName('TitleBar')
+$minBtn            = $window.FindName('MinBtn')
+$closeBtn          = $window.FindName('CloseBtn')
+$topEnvBadge       = $window.FindName('TopEnvBadge')
+$heroCard          = $window.FindName('HeroCard')
+$heroOrb           = $window.FindName('HeroOrb')
+$heroOrbIcon       = $window.FindName('HeroOrbIcon')
+$heroTitle         = $window.FindName('HeroTitle')
+$heroSub           = $window.FindName('HeroSub')
+$heroMeta          = $window.FindName('HeroMeta')
+$quickFixBtn       = $window.FindName('QuickFixBtn')
+$planLinkBtn       = $window.FindName('PlanLinkBtn')
+$planDot           = $window.FindName('PlanDot')
+$planStripText     = $window.FindName('PlanStripText')
+$openPlanTabBtn    = $window.FindName('OpenPlanTabBtn')
+$nodesCombo        = $window.FindName('NodesCombo')
+$speedBtn          = $window.FindName('SpeedBtn')
+$reconnectBtn      = $window.FindName('ReconnectBtn')
+$scanBtn           = $window.FindName('ScanBtn')
+$importBtn         = $window.FindName('ImportBtn')
+$appCardsControl   = $window.FindName('AppCardsControl')
+$drawerToggleBtn   = $window.FindName('DrawerToggleBtn')
+$checkBtn          = $window.FindName('CheckBtn')
+$envCmdBtn         = $window.FindName('EnvCmdBtn')
+$advancedDrawer    = $window.FindName('AdvancedDrawer')
+$tabRoutesBtn      = $window.FindName('TabRoutesBtn')
+$tabPlanBtn        = $window.FindName('TabPlanBtn')
+$tabToolsBtn       = $window.FindName('TabToolsBtn')
+$drawerHintText    = $window.FindName('DrawerHintText')
+$panelRoutes       = $window.FindName('PanelRoutes')
+$panelPlan         = $window.FindName('PanelPlan')
+$panelTools        = $window.FindName('PanelTools')
+$routesStatusText  = $window.FindName('RoutesStatusText')
+$refreshRoutesBtn  = $window.FindName('RefreshRoutesBtn')
+$routesEmptyText   = $window.FindName('RoutesEmptyText')
+$routesListControl = $window.FindName('RoutesListControl')
+$planActionVal     = $window.FindName('PlanActionVal')
+$planScopeVal      = $window.FindName('PlanScopeVal')
+$planProxyVal      = $window.FindName('PlanProxyVal')
+$planDnsVal        = $window.FindName('PlanDnsVal')
+$planAdviceVal     = $window.FindName('PlanAdviceVal')
+$refreshPlanBtn    = $window.FindName('RefreshPlanBtn')
+$executePlanBtn    = $window.FindName('ExecutePlanBtn')
+$groupCombo        = $window.FindName('GroupCombo')
+$modeBtn           = $window.FindName('ModeBtn')
+$cleanAllCheck     = $window.FindName('CleanAllCheck')
+$dnsBtn            = $window.FindName('DnsBtn')
+$copyBtn           = $window.FindName('CopyBtn')
+$logConsole        = $window.FindName('LogConsole')
 
 $conv = [Windows.Media.BrushConverter]::new()
-$bEmerald   = $conv.ConvertFromString('#34D399')
-$bEmeraldBg = $conv.ConvertFromString('#0D2E26')
-$bEmeraldBd = $conv.ConvertFromString('#155E4B')
-$bAmber     = $conv.ConvertFromString('#FBBF24')
-$bAmberBg   = $conv.ConvertFromString('#33240C')
-$bAmberBd   = $conv.ConvertFromString('#784F12')
-$bRed       = $conv.ConvertFromString('#FB7185')
-$bRedBg     = $conv.ConvertFromString('#35131D')
-$bRedBd     = $conv.ConvertFromString('#881337')
-$bMuted     = $conv.ConvertFromString('#64748B')
-$bSubtle    = $conv.ConvertFromString('#94A3B8')
-$bPillIdle  = $conv.ConvertFromString('#162030')
-$bPillIdleBd= $conv.ConvertFromString('#25344D')
+$bEmerald    = $conv.ConvertFromString('#34D399')
+$bEmeraldBg  = $conv.ConvertFromString('#0C2822')
+$bEmeraldBd  = $conv.ConvertFromString('#155745')
+$bSky        = $conv.ConvertFromString('#38BDF8')
+$bSkyBg      = $conv.ConvertFromString('#0D2337')
+$bSkyBd      = $conv.ConvertFromString('#1B496E')
+$bAmber      = $conv.ConvertFromString('#FBBF24')
+$bAmberBg    = $conv.ConvertFromString('#2D200B')
+$bAmberBd    = $conv.ConvertFromString('#6E4912')
+$bCoral      = $conv.ConvertFromString('#FB7185')
+$bCoralBg    = $conv.ConvertFromString('#30121C')
+$bCoralBd    = $conv.ConvertFromString('#7A1C33')
+$bMuted      = $conv.ConvertFromString('#64748B')
+$bSubtle     = $conv.ConvertFromString('#94A3B8')
+$bPillIdle   = $conv.ConvertFromString('#141D2B')
+$bPillIdleBd = $conv.ConvertFromString('#243247')
+$bTabActiveBg= $conv.ConvertFromString('#142033')
+$bTabActiveBd= $conv.ConvertFromString('#2A3E5E')
+$bTabActiveFg= $conv.ConvertFromString('#F1F5F9')
+$bTransparent= [Windows.Media.Brushes]::Transparent
 
-$avatarPalette = @('#1E3A5F', '#1F3A3D', '#312E81', '#3B1D36', '#1E293B')
+$avatarPalette = @('#182E4A', '#173236', '#25245C', '#331A30', '#1B2433')
 
 $script:routeState = $null
 $script:managedApps = @(Load-ManagedApps)
-$script:probeBadges = @{}
-$script:probeResults = @{}
+$script:probeByApp = @{}
 $script:lastDiag = $null
+$script:lastPlan = $null
+$script:lastRouteRows = @()
+$script:activeDrawerTab = 'Routes'
 $script:updatingUi = $false
+
+function Get-ToneBrushes([string]$Tone) {
+    switch ($Tone) {
+        'Emerald' { return @{ Bg = $bEmeraldBg; Bd = $bEmeraldBd; Fg = $bEmerald } }
+        'Sky'     { return @{ Bg = $bSkyBg;     Bd = $bSkyBd;     Fg = $bSky } }
+        'Amber'   { return @{ Bg = $bAmberBg;   Bd = $bAmberBd;   Fg = $bAmber } }
+        'Coral'   { return @{ Bg = $bCoralBg;   Bd = $bCoralBd;   Fg = $bCoral } }
+        default   { return @{ Bg = $bPillIdle;  Bd = $bPillIdleBd;Fg = $bSubtle } }
+    }
+}
+
+function Set-DrawerTab([ValidateSet('Routes', 'Plan', 'Tools')][string]$Tab, [switch]$EnsureOpen) {
+    $script:activeDrawerTab = $Tab
+    if ($EnsureOpen -and $advancedDrawer.Visibility -eq [Windows.Visibility]::Collapsed) {
+        $advancedDrawer.Visibility = [Windows.Visibility]::Visible
+    }
+    $panelRoutes.Visibility = if ($Tab -eq 'Routes') { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed }
+    $panelPlan.Visibility   = if ($Tab -eq 'Plan')   { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed }
+    $panelTools.Visibility  = if ($Tab -eq 'Tools')  { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed }
+
+    foreach ($pair in @(@($tabRoutesBtn, 'Routes'), @($tabPlanBtn, 'Plan'), @($tabToolsBtn, 'Tools'))) {
+        $btn = $pair[0]; $key = $pair[1]
+        if ($key -eq $Tab) {
+            $btn.Background = $bTabActiveBg
+            $btn.BorderBrush = $bTabActiveBd
+            $btn.Foreground = $bTabActiveFg
+        } else {
+            $btn.Background = $bTransparent
+            $btn.BorderBrush = $bTransparent
+            $btn.Foreground = $bSubtle
+        }
+    }
+    $drawerHintText.Text = switch ($Tab) {
+        'Routes' { '已脱敏进程路径 · 区分确认归属与线索' }
+        'Plan'   { '只读预演不改代理、DNS 与线路' }
+        'Tools'  { '策略组切换与脱敏报告导出' }
+    }
+    Update-DrawerToggleLabel
+}
+
+function Update-DrawerToggleLabel {
+    $cnt = @($script:lastRouteRows).Count
+    $cntTxt = if ($cnt -gt 0) { " ($cnt)" } else { '' }
+    if ($advancedDrawer.Visibility -eq [Windows.Visibility]::Visible) {
+        $drawerToggleBtn.Content = "收起诊断透视$cntTxt ▴"
+    } else {
+        $drawerToggleBtn.Content = "路由透视$cntTxt · 预演 · 工具 ▾"
+    }
+}
 
 $titleBar.Add_MouseLeftButtonDown({ $window.DragMove() })
 $minBtn.Add_Click({ $window.WindowState = [Windows.WindowState]::Minimized })
@@ -1937,55 +2513,83 @@ $closeBtn.Add_Click({ $window.Close() })
 $drawerToggleBtn.Add_Click({
     if ($advancedDrawer.Visibility -eq [Windows.Visibility]::Collapsed) {
         $advancedDrawer.Visibility = [Windows.Visibility]::Visible
-        $drawerToggleBtn.Content = '收起工具与日志 ▴'
+        Set-DrawerTab $script:activeDrawerTab
     } else {
         $advancedDrawer.Visibility = [Windows.Visibility]::Collapsed
-        $drawerToggleBtn.Content = '更多工具与诊断日志 ▾'
+        Update-DrawerToggleLabel
     }
 })
+$tabRoutesBtn.Add_Click({ Set-DrawerTab 'Routes' })
+$tabPlanBtn.Add_Click({ Set-DrawerTab 'Plan' })
+$tabToolsBtn.Add_Click({ Set-DrawerTab 'Tools' })
+$openPlanTabBtn.Add_Click({ Set-DrawerTab 'Plan' -EnsureOpen })
 
-function Set-HeroVisual([ValidateSet('Ok', 'Warn', 'Err', 'Busy')][string]$Level, [string]$Title, [string]$Sub) {
+function Set-HeroVisual([ValidateSet('Ok', 'Info', 'Warn', 'Err', 'Busy')][string]$Level, [string]$Title, [string]$Sub, [string]$Meta = '', [string]$CtaText = '') {
     $heroTitle.Text = $Title
     $heroSub.Text = $Sub
+    if ($Meta) { $heroMeta.Text = $Meta }
+    if ($CtaText) { $quickFixBtn.Content = $CtaText }
     switch ($Level) {
         'Ok' {
-            $heroGrad1.Color = [Windows.Media.ColorConverter]::ConvertFromString('#0D2B26')
-            $heroCard.BorderBrush = $conv.ConvertFromString('#1B4D42')
-            $heroOrb.Background = $conv.ConvertFromString('#113B31')
+            $heroCard.Background = $conv.ConvertFromString('#0D1D1C')
+            $heroCard.BorderBrush = $conv.ConvertFromString('#1A493E')
+            $heroOrb.Background = $conv.ConvertFromString('#10332B')
             $heroOrb.BorderBrush = $bEmerald
             $heroOrbIcon.Text = '✓'
             $heroOrbIcon.Foreground = $bEmerald
         }
+        'Info' {
+            $heroCard.Background = $conv.ConvertFromString('#0E1927')
+            $heroCard.BorderBrush = $conv.ConvertFromString('#1C4163')
+            $heroOrb.Background = $conv.ConvertFromString('#10293E')
+            $heroOrb.BorderBrush = $bSky
+            $heroOrbIcon.Text = '◉'
+            $heroOrbIcon.FontSize = 20
+            $heroOrbIcon.Foreground = $bSky
+        }
         'Warn' {
-            $heroGrad1.Color = [Windows.Media.ColorConverter]::ConvertFromString('#2E220D')
-            $heroCard.BorderBrush = $conv.ConvertFromString('#6B4A14')
-            $heroOrb.Background = $conv.ConvertFromString('#3D2B0E')
+            $heroCard.Background = $conv.ConvertFromString('#1E180D')
+            $heroCard.BorderBrush = $conv.ConvertFromString('#5E4213')
+            $heroOrb.Background = $conv.ConvertFromString('#33230C')
             $heroOrb.BorderBrush = $bAmber
             $heroOrbIcon.Text = '!'
             $heroOrbIcon.Foreground = $bAmber
         }
         'Err' {
-            $heroGrad1.Color = [Windows.Media.ColorConverter]::ConvertFromString('#32131D')
-            $heroCard.BorderBrush = $conv.ConvertFromString('#7A1C33')
-            $heroOrb.Background = $conv.ConvertFromString('#451624')
-            $heroOrb.BorderBrush = $bRed
+            $heroCard.Background = $conv.ConvertFromString('#221017')
+            $heroCard.BorderBrush = $conv.ConvertFromString('#6D1B30')
+            $heroOrb.Background = $conv.ConvertFromString('#3A1420')
+            $heroOrb.BorderBrush = $bCoral
             $heroOrbIcon.Text = '✕'
-            $heroOrbIcon.Foreground = $bRed
+            $heroOrbIcon.Foreground = $bCoral
         }
         'Busy' {
-            $heroGrad1.Color = [Windows.Media.ColorConverter]::ConvertFromString('#102338')
-            $heroCard.BorderBrush = $conv.ConvertFromString('#1E4268')
-            $heroOrb.Background = $conv.ConvertFromString('#15314F')
-            $heroOrb.BorderBrush = $conv.ConvertFromString('#38BDF8')
+            $heroCard.Background = $conv.ConvertFromString('#0F1B2B')
+            $heroCard.BorderBrush = $conv.ConvertFromString('#1D4368')
+            $heroOrb.Background = $conv.ConvertFromString('#132C47')
+            $heroOrb.BorderBrush = $bSky
             $heroOrbIcon.Text = '↻'
-            $heroOrbIcon.Foreground = $conv.ConvertFromString('#38BDF8')
+            $heroOrbIcon.Foreground = $bSky
         }
     }
 }
 
+function Apply-PlanPresentation($Plan) {
+    $script:lastPlan = $Plan
+    $pp = Get-QuickFixPlanPresentation $Plan
+    $planStripText.Text = $pp.OneLiner
+    $tb = Get-ToneBrushes $pp.Tone
+    $planDot.Background = $tb.Fg
+    $planActionVal.Text = $pp.ActionTxt
+    $planScopeVal.Text  = $pp.ScopeTxt
+    $planProxyVal.Text  = $pp.ProxyTxt
+    $planDnsVal.Text    = $pp.DnsTxt
+    $planAdviceVal.Text = if ($pp.Advice) { $pp.Advice } else { '只读预演完成，确认后可按此方案执行。' }
+}
+
 function Set-Busy([bool]$Busy) {
     $window.Cursor = if ($Busy) { [Windows.Input.Cursors]::Wait } else { [Windows.Input.Cursors]::Arrow }
-    foreach ($c in @($quickFixBtn, $nodesCombo, $speedBtn, $reconnectBtn, $scanBtn, $importBtn, $checkBtn, $groupCombo, $modeBtn, $dnsBtn)) {
+    foreach ($c in @($quickFixBtn, $planLinkBtn, $nodesCombo, $speedBtn, $reconnectBtn, $scanBtn, $importBtn, $checkBtn, $groupCombo, $modeBtn, $dnsBtn, $refreshRoutesBtn, $refreshPlanBtn, $executePlanBtn)) {
         $c.IsEnabled = -not $Busy
     }
     Invoke-UiPump
@@ -1996,14 +2600,43 @@ function Refresh-AppCards {
     try {
         $snap = Get-LiveNetworkSnapshot $script:routeState
         $cards = [Collections.ObjectModel.ObservableCollection[object]]::new()
+        $routeItems = [Collections.ObjectModel.ObservableCollection[object]]::new()
         $activeAppCount = 0
         $leakCount = 0
+        $otherProxyCount = 0
         $idx = 0
 
         foreach ($app in $script:managedApps) {
             $rec = Get-AppLiveRecognition $app $snap $script:routeState
+            $evSum = Get-RouteEvidenceSummary $rec
             if ($rec.ProxyConns -gt 0) { $activeAppCount++ }
-            if ($rec.VpnTone -eq 'Warn') { $leakCount++ }
+            if ($evSum.DirectCount -gt 0) { $leakCount++ }
+            if ($evSum.OtherProxyCount -gt 0) { $otherProxyCount++ }
+
+            foreach ($row in $evSum.Rows) {
+                $rtTone = switch ($row.Route) {
+                    'SelectedGroup' { 'Emerald' }
+                    'OtherProxy'    { 'Amber' }
+                    'Direct'        { 'Coral' }
+                    default         { 'Idle' }
+                }
+                $rtBrush = Get-ToneBrushes $rtTone
+                [void]$routeItems.Add([PSCustomObject]@{
+                    AppId        = $row.AppId
+                    AppName      = $row.AppName
+                    Route        = $row.Route
+                    RouteLabel   = $row.RouteLabel
+                    RouteBg      = $rtBrush.Bg
+                    RouteBd      = $rtBrush.Bd
+                    RouteFg      = $rtBrush.Fg
+                    EvLabel      = $row.EvLabel
+                    Host         = $row.Host
+                    HostDisplay  = $row.HostDisplay
+                    RuleText     = $row.RuleText
+                    ChainText    = $row.ChainText
+                    RuleAndChain = "$($row.RuleText)  ·  $($row.ChainText)"
+                })
+            }
 
             $iconImg = Get-AppIconImage $app $rec.SampleExe
             $mono = if ($app.Name.Length -gt 0) { $app.Name.Substring(0, 1).ToUpper() } else { 'A' }
@@ -2011,16 +2644,13 @@ function Refresh-AppCards {
             $idx++
 
             $subColor = switch ($rec.VpnTone) { 'Ok' { $bEmerald } 'Warn' { $bAmber } default { $bMuted } }
+            $chipBrush = Get-ToneBrushes $evSum.ChipTone
 
-            $resState = if ($script:probeResults.ContainsKey($app.Id)) { $script:probeResults[$app.Id] } else { 'Idle' }
-            $badgeTxt = if ($script:probeBadges.ContainsKey($app.Id)) { $script:probeBadges[$app.Id] } else { '待体检' }
+            $probeObj = if ($script:probeByApp.ContainsKey($app.Id)) { $script:probeByApp[$app.Id] } else { $null }
+            $pill = Get-ProbePillPresentation $probeObj
+            $pillBrush = Get-ToneBrushes $pill.Tone
 
-            $pBg = $bPillIdle; $pBd = $bPillIdleBd; $pFg = $bSubtle
-            if ($resState -in 'HttpResponse', 'AuthenticationRequired') {
-                $pBg = $bEmeraldBg; $pBd = $bEmeraldBd; $pFg = $bEmerald
-            } elseif ($resState -ne 'Idle') {
-                $pBg = $bRedBg; $pBd = $bRedBd; $pFg = $bRed
-            }
+            $subtitle = if ($rec.LiveDomains.Count -gt 0) { "$($rec.HumanSubtitle) · $($rec.LiveDomains[0])" } else { $rec.HumanSubtitle }
 
             [void]$cards.Add([PSCustomObject]@{
                 AppId         = $app.Id
@@ -2030,21 +2660,46 @@ function Refresh-AppCards {
                 Monogram      = $mono
                 MonogramVis   = if ($null -eq $iconImg) { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed }
                 AvatarBg      = $avBg
-                Subtitle      = $rec.HumanSubtitle
+                Subtitle      = $subtitle
                 SubtitleColor = $subColor
-                PillText      = $badgeTxt
-                PillBg        = $pBg
-                PillBorder    = $pBd
-                PillFg        = $pFg
+                RouteChipTag  = "route::$($app.Id)"
+                RouteChipText = $evSum.ChipText
+                RouteChipBg   = $chipBrush.Bg
+                RouteChipBd   = $chipBrush.Bd
+                RouteChipFg   = $chipBrush.Fg
+                ProbeBtnTag   = "probe::$($app.Id)"
+                RemoveBtnTag  = "remove::$($app.Id)"
+                PillText      = $pill.Text
+                PillTooltip   = $pill.Tooltip
+                PillBg        = $pillBrush.Bg
+                PillBorder    = $pillBrush.Bd
+                PillFg        = $pillBrush.Fg
             })
         }
         $appCardsControl.ItemsSource = $cards
+        $script:lastRouteRows = @($routeItems)
+        $routesListControl.ItemsSource = $routeItems
+
+        if (-not $snap.ConnectionsAvailable) {
+            $routesStatusText.Text = '连接快照读取失败（无法连接 Clash /connections 接口）'
+            $routesEmptyText.Text = '未能读取 Clash 连接记录，请检查 Clash Verge 运行状态'
+            $routesEmptyText.Visibility = [Windows.Visibility]::Visible
+        } elseif ($routeItems.Count -eq 0) {
+            $routesStatusText.Text = "连接快照正常 · 当前策略组「$($script:routeState.Group)」下暂无守护软件活跃连接"
+            $routesEmptyText.Text = '守护软件当前空闲，暂无活跃连接（属于正常现象）'
+            $routesEmptyText.Visibility = [Windows.Visibility]::Visible
+        } else {
+            $routesStatusText.Text = "已捕获 $($routeItems.Count) 条连接快照 · 策略组「$($script:routeState.Group)」"
+            $routesEmptyText.Visibility = [Windows.Visibility]::Collapsed
+        }
+        Update-DrawerToggleLabel
 
         if ($script:routeState) {
-            $pMode = if ($script:routeState.TunEnabled) { 'TUN 增强开启' } elseif ($script:routeState.SysProxyEnabled) { "代理已开 ($($script:routeState.Port))" } else { '系统代理未开 !' }
-            $topEnvBadge.Text = "$pMode  ·  $activeAppCount 款软件正在走代理"
+            $pMode = if ($script:routeState.TunEnabled) { 'TUN' } elseif ($script:routeState.SysProxyEnabled) { "代理 $($script:routeState.Port)" } else { '代理未开!' }
+            $mLabel = if ($script:routeState.Mode -eq 'rule') { '规则' } else { $script:routeState.Mode }
+            $topEnvBadge.Text = "$pMode · $mLabel · $activeAppCount 款走代理"
         }
-        return [PSCustomObject]@{ ActiveApps = $activeAppCount; LeakCount = $leakCount }
+        return [PSCustomObject]@{ ActiveApps = $activeAppCount; LeakCount = $leakCount; OtherProxyCount = $otherProxyCount }
     }
     finally {
         $script:updatingUi = $false
@@ -2077,8 +2732,10 @@ function Run-FullHealthCheck {
     }
     catch {
         $script:routeState = $null
+        $script:lastDiag = $null
+        Apply-PlanPresentation $null
         $topEnvBadge.Text = 'Clash 未运行'
-        Set-HeroVisual 'Err' '尚未连接 Clash Verge' $_.Exception.Message
+        Set-HeroVisual 'Err' '尚未连接 Clash Verge' $_.Exception.Message 'Clash 管道未就绪' '⚡ 重新检测'
         $logConsole.Text = $_.Exception.Message
         [void](Refresh-AppCards)
         return
@@ -2087,46 +2744,54 @@ function Run-FullHealthCheck {
     $enabledApps = @($script:managedApps | Where-Object { $_.Enabled })
     if ($enabledApps.Count -eq 0) {
         $stats = Refresh-AppCards
-        Set-HeroVisual 'Ok' "当前线路：$($script:routeState.Current)" '开启下方软件右侧开关，即可自动验证连通状态'
+        $hero = Get-HeroPresentation $script:routeState $null $stats
+        Set-HeroVisual $hero.Level $hero.Title $hero.Sub $hero.Meta $hero.CtaText
+        Apply-PlanPresentation $null
         return
     }
 
     Set-Busy $true
-    Set-HeroVisual 'Busy' '正在为你检查网络...' "正在验证 $($enabledApps.Count) 款守护软件在「$($script:routeState.Current)」上的连通性"
+    Set-HeroVisual 'Busy' '正在检查网络与路由归属...' "正在验证 $($enabledApps.Count) 款守护软件在「$($script:routeState.Current)」上的端点响应" "策略组 $($script:routeState.Group) · $($script:routeState.Current)"
     try {
         $diag = Get-ConnectionDiagnostic $script:routeState $enabledApps '' -IncludeTrace
         $script:lastDiag = $diag
+        $script:probeByApp = @{}
         foreach ($r in $diag.Results) {
-            if ($r.AppId) {
-                $script:probeResults[$r.AppId] = $r.Result
-                $script:probeBadges[$r.AppId] = $r.Badge
-            }
+            if ($r.AppId) { $script:probeByApp[$r.AppId] = $r }
         }
         $stats = Refresh-AppCards
-        $locTxt = if ($diag.ExitTrace) { " · 出口 $($diag.ExitTrace.Loc)" } else { '' }
-
-        if (-not $script:routeState.SysProxyEnabled -and -not $script:routeState.TunEnabled) {
-            Set-HeroVisual 'Warn' '系统代理未开启' '软件可能无法连上外网，点击右侧「⚡ 一键自动修复」即可自动开启并连通'
-        }
-        elseif ($diag.NeedsRouteRepair) {
-            Set-HeroVisual 'Err' '发现连接异常' $diag.Advice
-        }
-        elseif (-not $diag.AllOk) {
-            Set-HeroVisual 'Warn' '请查看诊断结果' $diag.Advice
-        }
-        elseif ($diag.Status -eq 'Reachable' -and $diag.MaxElapsedMs -gt 1200) {
-            Set-HeroVisual 'Warn' "网络能通但偏慢 ($($diag.MaxElapsedMs) ms)" "当前「$($script:routeState.Current)」响应较慢$locTxt，点「⚡ 一键自动修复」可换更快线路"
-        }
-        elseif ($stats.LeakCount -gt 0) {
-            Set-HeroVisual 'Warn' "线路畅通 · 有软件未走代理" "当前「$($script:routeState.Current)」正常$locTxt，但下方标出了走直连的连接，可检查 Clash 规则与策略组"
-        }
-        else {
-            Set-HeroVisual 'Ok' "探测端点可达$locTxt" $diag.Advice
-        }
+        $plan = Get-QuickFixPlan $script:routeState $diag ([bool]$cleanAllCheck.IsChecked)
+        Apply-PlanPresentation $plan
+        $hero = Get-HeroPresentation $script:routeState $diag $stats
+        Set-HeroVisual $hero.Level $hero.Title $hero.Sub $hero.Meta $hero.CtaText
         $logConsole.Text = $diag.Message
     }
     catch {
         Set-HeroVisual 'Err' '网络检查出错' $_.Exception.Message
+        $logConsole.Text = $_.Exception.Message
+    }
+    finally {
+        Set-Busy $false
+    }
+}
+
+function Run-ReadOnlyPlanPreview {
+    if ($null -eq $script:routeState) { Run-FullHealthCheck; return }
+    Set-Busy $true
+    try {
+        $reqGrp = if ($groupCombo.SelectedItem) { [string]$groupCombo.SelectedItem } else { '' }
+        $enabledApps = @($script:managedApps | Where-Object { $_.Enabled })
+        $plan = Get-QuickFixPreview $reqGrp $enabledApps ([bool]$cleanAllCheck.IsChecked)
+        Apply-PlanPresentation $plan
+        foreach ($r in $plan.Diagnostic.Results) {
+            if ($r.AppId) { $script:probeByApp[$r.AppId] = $r }
+        }
+        [void](Refresh-AppCards)
+        Set-DrawerTab 'Plan' -EnsureOpen
+        $logConsole.Text = "[只读预演] $($plan.Action) | Scope=$($plan.ConnectionScope) | FlushDns=$($plan.FlushDns) | EnableProxy=$($plan.EnableSystemProxy)`r`n$($plan.Diagnostic.Message)"
+    }
+    catch {
+        Set-HeroVisual 'Err' '预演失败' $_.Exception.Message
         $logConsole.Text = $_.Exception.Message
     }
     finally {
@@ -2140,7 +2805,7 @@ function Show-DarkInputDialog([string]$Title, [string]$Prompt, [string]$DefaultV
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Width="440" Height="185" WindowStartupLocation="CenterOwner"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent" FontFamily="Microsoft YaHei UI">
-    <Border Margin="10" CornerRadius="14" Background="#141C28" BorderBrush="#2E3F59" BorderThickness="1" Padding="18,16">
+    <Border Margin="10" CornerRadius="14" Background="#111824" BorderBrush="#2C3D57" BorderThickness="1" Padding="18,16">
         <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="16" Opacity="0.6"/></Border.Effect>
         <Grid>
             <Grid.RowDefinitions>
@@ -2149,13 +2814,13 @@ function Show-DarkInputDialog([string]$Title, [string]$Prompt, [string]$DefaultV
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
             <TextBlock x:Name="PromptLabel" Foreground="#E2E8F0" FontSize="13" Margin="0,0,0,10" TextWrapping="Wrap"/>
-            <TextBox x:Name="InputBox" Grid.Row="1" Background="#090D14" Foreground="#F8FAFC" CaretBrush="#38BDF8"
-                     BorderBrush="#334155" BorderThickness="1" Padding="9,6" FontSize="12.5" FontFamily="Consolas, Microsoft YaHei UI"/>
+            <TextBox x:Name="InputBox" Grid.Row="1" Background="#070A10" Foreground="#F8FAFC" CaretBrush="#38BDF8"
+                     BorderBrush="#2C3D57" BorderThickness="1" Padding="9,6" FontSize="12.5" FontFamily="Consolas, Microsoft YaHei UI"/>
             <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom">
                 <Button x:Name="OkBtn" Content="保存" Width="82" Height="30" Margin="0,0,8,0" IsDefault="True"
-                        Background="#0EA5E9" Foreground="#FFFFFF" FontWeight="SemiBold" BorderThickness="0" Cursor="Hand"/>
+                        Background="#0284C7" Foreground="#FFFFFF" FontWeight="SemiBold" BorderThickness="0" Cursor="Hand"/>
                 <Button Content="取消" Width="72" Height="30" IsCancel="True"
-                        Background="#1E293B" Foreground="#CBD5E1" BorderThickness="0" Cursor="Hand"/>
+                        Background="#1A2434" Foreground="#CBD5E1" BorderThickness="0" Cursor="Hand"/>
             </StackPanel>
         </Grid>
     </Border>
@@ -2193,7 +2858,7 @@ function Handle-ImportPaths([string[]]$Paths) {
     }
 }
 
-# Routed events inside AppCardsControl (Toggle, Edit URL Pill, Remove X)
+# Routed events inside AppCardsControl (Toggle, Route Chip, Probe Pill, Remove X)
 $appCardsControl.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler]{
     param($sender, $e)
     if ($script:updatingUi) { return }
@@ -2207,13 +2872,21 @@ $appCardsControl.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent
         return
     }
     if ($src -is [Windows.Controls.Button] -and $src.Tag) {
-        $id = [string]$src.Tag
-        if ([string]$src.Content -eq '✕') {
+        $tagStr = [string]$src.Tag
+        if ($tagStr.StartsWith('route::')) {
+            [void](Refresh-AppCards)
+            Set-DrawerTab 'Routes' -EnsureOpen
+            return
+        }
+        if ($tagStr.StartsWith('remove::')) {
+            $id = $tagStr.Substring(8)
             $script:managedApps = @($script:managedApps | Where-Object { $_.Id -cne $id })
             Save-ManagedApps $script:managedApps
             [void](Refresh-AppCards)
+            return
         }
-        else {
+        if ($tagStr.StartsWith('probe::')) {
+            $id = $tagStr.Substring(7)
             $targetApp = $script:managedApps | Where-Object { $_.Id -ceq $id } | Select-Object -First 1
             if ($targetApp) {
                 $ans = Show-DarkInputDialog '自定义检测网址' "设置「$($targetApp.Name)」用于检测网络连通的网址：" $targetApp.ProbeUrl
@@ -2245,37 +2918,66 @@ $window.Add_Drop({
     }
 })
 
-# 1. THE HERO BUTTON: 1-Click Foolproof QuickFix
-$quickFixBtn.Add_Click({
+# Keyboard shortcuts (F5 = recheck, Ctrl+Shift+C = copy redacted report)
+$window.Add_KeyDown({
+    param($s, $e)
+    if ($e.Key -eq [Windows.Input.Key]::F5 -and $checkBtn.IsEnabled) {
+        $e.Handled = $true
+        Run-FullHealthCheck
+    } elseif ($e.Key -eq [Windows.Input.Key]::C -and
+              ([Windows.Input.Keyboard]::Modifiers -band ([Windows.Input.ModifierKeys]::Control -bor [Windows.Input.ModifierKeys]::Shift)) -eq ([Windows.Input.ModifierKeys]::Control -bor [Windows.Input.ModifierKeys]::Shift)) {
+        $e.Handled = $true
+        $report = Format-RedactedDiagnosticReport $script:routeState $script:lastDiag $script:lastPlan $script:lastRouteRows
+        [Windows.Clipboard]::SetText($report)
+        Set-HeroVisual 'Info' '脱敏诊断报告已复制' '可直接粘贴用于排查（已自动隐去 IP 后两段与进程绝对路径）'
+    }
+})
+
+function Invoke-UiQuickFix {
     $enabledApps = @($script:managedApps | Where-Object { $_.Enabled })
     Set-Busy $true
     try {
         $reqGrp = if ($groupCombo.SelectedItem) { [string]$groupCombo.SelectedItem } else { '' }
         $res = Invoke-SmartQuickFix $reqGrp $enabledApps ([bool]$cleanAllCheck.IsChecked) {
             param($txt)
-            Set-HeroVisual 'Busy' '正在一键修复...' $txt
+            Set-HeroVisual 'Busy' '正在执行一键修复...' $txt
         }
+        $script:lastDiag = $res.Diagnostic
+        $script:probeByApp = @{}
         foreach ($r in $res.Diagnostic.Results) {
-            if ($r.AppId) {
-                $script:probeResults[$r.AppId] = $r.Result
-                $script:probeBadges[$r.AppId] = $r.Badge
-            }
+            if ($r.AppId) { $script:probeByApp[$r.AppId] = $r }
         }
         $fresh = Get-RouteState $reqGrp
         Apply-RouteState $fresh
         [void](Refresh-AppCards)
-        $level = if ($res.Action -eq 'DiagnosticsOnly') { 'Warn' } else { 'Ok' }
-        Set-HeroVisual $level $res.Headline $res.Subtitle
+        Apply-PlanPresentation (Get-QuickFixPlan $fresh $res.Diagnostic ([bool]$cleanAllCheck.IsChecked))
+        $level = switch ([string]$res.Action) {
+            'DiagnosticsOnly' { if ($res.Diagnostic.Status -in 'ProxyIssue', 'ServiceIssue') { 'Warn' } elseif ($res.Diagnostic.Status -eq 'InvalidProxyPort') { 'Err' } else { 'Info' } }
+            'RefreshedCurrent' { if ($res.Diagnostic.Status -eq 'EndpointReachable') { 'Info' } else { 'Ok' } }
+            default { 'Ok' }
+        }
+        Set-HeroVisual $level $res.Headline $res.Subtitle "策略组 $($fresh.Group) · 当前线路 $($fresh.Current)"
         $logConsole.Text = $res.Message
     }
     catch {
         Set-HeroVisual 'Err' '自动修复遇到问题' $_.Exception.Message
         $logConsole.Text = $_.Exception.Message
+        try {
+            $reqGrp = if ($groupCombo.SelectedItem) { [string]$groupCombo.SelectedItem } else { '' }
+            Apply-RouteState (Get-RouteState $reqGrp)
+            [void](Refresh-AppCards)
+        } catch {}
     }
     finally { Set-Busy $false }
-})
+}
 
-# 2. Instant Switch when user picks a node in ComboBox!
+$quickFixBtn.Add_Click({ Invoke-UiQuickFix })
+$executePlanBtn.Add_Click({ Invoke-UiQuickFix })
+$planLinkBtn.Add_Click({ Run-ReadOnlyPlanPreview })
+$refreshPlanBtn.Add_Click({ Run-ReadOnlyPlanPreview })
+$refreshRoutesBtn.Add_Click({ [void](Refresh-AppCards) })
+
+# Instant Switch when user picks a node in ComboBox
 $nodesCombo.Add_SelectionChanged({
     if ($script:updatingUi -or $null -eq $script:routeState -or $null -eq $nodesCombo.SelectedItem) { return }
     $chosen = $nodesCombo.SelectedItem.Name
@@ -2292,6 +2994,7 @@ $nodesCombo.Add_SelectionChanged({
     catch {
         Set-HeroVisual 'Err' '切换节点失败' $_.Exception.Message
         $logConsole.Text = $_.Exception.Message
+        try { Apply-RouteState (Get-RouteState ([string]$groupCombo.SelectedItem)) } catch {}
     }
     finally { Set-Busy $false }
 })
@@ -2299,7 +3002,7 @@ $nodesCombo.Add_SelectionChanged({
 $reconnectBtn.Add_Click({
     if ($null -eq $script:routeState) { Run-FullHealthCheck; return }
     Set-Busy $true
-    Set-HeroVisual 'Busy' '正在刷新重连...' '正在断开卡死的旧连接并刷新 DNS 缓存'
+    Set-HeroVisual 'Busy' '正在刷新重连...' '正在清理旧连接并刷新本机 DNS 缓存'
     try {
         $null = & ipconfig.exe /flushdns 2>$null
         $enabledApps = @($script:managedApps | Where-Object { $_.Enabled })
@@ -2315,7 +3018,7 @@ $reconnectBtn.Add_Click({
 $speedBtn.Add_Click({
     if ($null -eq $script:routeState) { Run-FullHealthCheck; if ($null -eq $script:routeState) { return } }
     Set-Busy $true
-    Set-HeroVisual 'Busy' '正在给全部节点测速...' '大约需要 3 秒，完成后打开线路下拉框即可看到每个节点的延迟'
+    Set-HeroVisual 'Busy' '正在并发测速全部节点...' '大约需要 3 秒，仅对手动策略组请求 204 测速并按延迟排序'
     try {
         $tested = Invoke-GroupSpeedtest $script:routeState
         $okCount = @($tested.Items | Where-Object { $_.DelayMs -gt 0 }).Count
@@ -2327,6 +3030,12 @@ $speedBtn.Add_Click({
 })
 
 $checkBtn.Add_Click({ Run-FullHealthCheck })
+
+$cleanAllCheck.Add_Click({
+    if ($script:routeState -and $script:lastDiag) {
+        Apply-PlanPresentation (Get-QuickFixPlan $script:routeState $script:lastDiag ([bool]$cleanAllCheck.IsChecked))
+    }
+})
 
 $importBtn.Add_Click({
     $dlg = [Microsoft.Win32.OpenFileDialog]@{
@@ -2344,7 +3053,7 @@ $scanBtn.Add_Click({
     try {
         $cands = @(Scan-CandidateApps $script:routeState)
         if ($cands.Count -eq 0) {
-            Set-HeroVisual 'Ok' '没有发现新的待添加软件' '正在走代理的软件都已在下方守护列表中，也可直接把桌面图标拖进来'
+            Set-HeroVisual 'Info' '没有发现新的待添加软件' '正在走代理的软件都已在守护列表中，也可直接把桌面图标拖进来'
             return
         }
 
@@ -2353,7 +3062,7 @@ $scanBtn.Add_Click({
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Width="500" Height="360" WindowStartupLocation="CenterOwner"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent" FontFamily="Microsoft YaHei UI">
-    <Border Margin="10" CornerRadius="15" Background="#121824" BorderBrush="#2A3B54" BorderThickness="1" Padding="18,16">
+    <Border Margin="10" CornerRadius="14" Background="#101722" BorderBrush="#26364F" BorderThickness="1" Padding="18,16">
         <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="18" Opacity="0.65"/></Border.Effect>
         <Grid>
             <Grid.RowDefinitions>
@@ -2365,7 +3074,7 @@ $scanBtn.Add_Click({
                 <TextBlock Text="自动发现以下软件" FontSize="15" FontWeight="Bold" Foreground="#F8FAFC"/>
                 <TextBlock Text="勾选需要纳入网络守护的软件，点击「一键添加」即可：" FontSize="12" Foreground="#94A3B8" Margin="0,3,0,0"/>
             </StackPanel>
-            <Border Grid.Row="1" Background="#090D14" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="9" Padding="6">
+            <Border Grid.Row="1" Background="#070A10" BorderBrush="#1D293D" BorderThickness="1" CornerRadius="9" Padding="6">
                 <ListBox x:Name="CandList" Background="Transparent" BorderThickness="0">
                     <ListBox.ItemTemplate>
                         <DataTemplate>
@@ -2377,9 +3086,9 @@ $scanBtn.Add_Click({
             </Border>
             <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
                 <Button x:Name="OkBtn" Content="一键添加" Width="106" Height="32" Margin="0,0,8,0" IsDefault="True"
-                        Background="#0EA5E9" Foreground="#FFFFFF" FontWeight="SemiBold" BorderThickness="0" Cursor="Hand"/>
+                        Background="#0284C7" Foreground="#FFFFFF" FontWeight="SemiBold" BorderThickness="0" Cursor="Hand"/>
                 <Button Content="取消" Width="76" Height="32" IsCancel="True"
-                        Background="#1E293B" Foreground="#CBD5E1" BorderThickness="0" Cursor="Hand"/>
+                        Background="#1A2434" Foreground="#CBD5E1" BorderThickness="0" Cursor="Hand"/>
             </StackPanel>
         </Grid>
     </Border>
@@ -2431,34 +3140,32 @@ $envCmdBtn.Add_Click({
 `$env:HTTP_PROXY="http://127.0.0.1:$p"; `$env:HTTPS_PROXY="http://127.0.0.1:$p"; `$env:ALL_PROXY="http://127.0.0.1:$p"
 "@
     [Windows.Clipboard]::SetText($cmdText.Trim())
-    Set-HeroVisual 'Ok' '已复制终端代理命令' "去 PowerShell 窗口粘贴回车，命令行工具即可走 $p 端口代理"
+    Set-HeroVisual 'Info' '已复制终端代理命令' "去 PowerShell 窗口粘贴回车，命令行工具即可走 $p 端口代理"
 })
 
 $copyBtn.Add_Click({
-    $txt = "$($heroTitle.Text)`r`n$($heroSub.Text)`r`n`r`n$($logConsole.Text)"
-    [Windows.Clipboard]::SetText($txt)
-    Set-HeroVisual 'Ok' '诊断报告已复制' '可直接粘贴发送以供排查'
+    $report = Format-RedactedDiagnosticReport $script:routeState $script:lastDiag $script:lastPlan $script:lastRouteRows
+    [Windows.Clipboard]::SetText($report)
+    Set-HeroVisual 'Info' '脱敏诊断报告已复制' '可直接粘贴发送以供排查（已自动脱敏 IP 与路径）'
 })
 
 if ($Mode -eq 'RenderPreview') {
-    if ($ExpandDrawer) {
-        $advancedDrawer.Visibility = [Windows.Visibility]::Visible
-        $drawerToggleBtn.Content = '收起工具与日志 ▴'
-    }
     Run-FullHealthCheck
+    if ($ExpandDrawer) {
+        Set-DrawerTab $DrawerTab -EnsureOpen
+    }
     $logConsole.Text = ($logConsole.Text -replace '(\d+\.\d+)\.\d+\.\d+', '$1.*.*')
 
     $outer = $window.Content
-    $w = 560
+    $w = 616
     $outer.Measure([Windows.Size]::new($w, [Double]::PositiveInfinity))
     $h = [int][Math]::Ceiling($outer.DesiredSize.Height)
     $outer.Arrange([Windows.Rect]::new(0, 0, $w, $h))
     $outer.UpdateLayout()
 
-    # Add dark canvas backdrop behind transparent window margin so GitHub preview looks crisp on light & dark pages
     $dv = [Windows.Media.DrawingVisual]::new()
     $dc = $dv.RenderOpen()
-    $dc.DrawRectangle($conv.ConvertFromString('#070A10'), $null, [Windows.Rect]::new(0, 0, $w, $h))
+    $dc.DrawRectangle($conv.ConvertFromString('#06090F'), $null, [Windows.Rect]::new(0, 0, $w, $h))
     $vb = [Windows.Media.VisualBrush]::new($outer)
     $dc.DrawRectangle($vb, $null, [Windows.Rect]::new(0, 0, $w, $h))
     $dc.Close()
