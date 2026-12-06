@@ -280,5 +280,25 @@ Run-Test 'Select-FastestNonHkNode skips HK, dead, and ReconnectOnly nodes unless
     Assert-Equal (Select-FastestNonHkNode $hkOnly -AllowHkFallback).Name '香港专线' 'Should return HK when fallback explicitly enabled'
 }
 
+Run-Test 'Filter-RouteRows isolates target app and tallies route distribution accurately' {
+    $rows = @(
+        [PSCustomObject]@{ AppId = 'antigravity'; Route = 'SelectedGroup' }
+        [PSCustomObject]@{ AppId = 'antigravity'; Route = 'Direct' }
+        [PSCustomObject]@{ AppId = 'codex';       Route = 'SelectedGroup' }
+        [PSCustomObject]@{ AppId = 'codex';       Route = 'OtherProxy' }
+    )
+    $all = Filter-RouteRows $rows
+    Assert-Equal $all.TotalCount 4 'Empty AppId returns all rows'
+    Assert-Equal $all.SelectedCount 2 'All SelectedGroup count'
+    Assert-Equal $all.DirectCount 1 'All Direct count'
+    Assert-Equal $all.OtherCount 1 'All OtherProxy count'
+
+    $onlyCodex = Filter-RouteRows $rows 'codex'
+    Assert-Equal $onlyCodex.TotalCount 2 'Codex filter isolates 2 rows'
+    Assert-Equal $onlyCodex.SelectedCount 1 'Codex SelectedGroup count'
+    Assert-Equal $onlyCodex.DirectCount 0 'Codex Direct count'
+    Assert-Equal $onlyCodex.OtherCount 1 'Codex OtherProxy count'
+}
+
 Write-Host "$script:passed passed, $script:failed failed."
 if ($script:failed -gt 0) { exit 1 }

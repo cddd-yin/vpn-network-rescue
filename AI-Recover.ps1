@@ -1746,6 +1746,25 @@ function Close-ClashConnectionIds($State, [string[]]$Ids) {
     return $closed
 }
 
+function Filter-RouteRows($Rows, [string]$AppId = '') {
+    $all = @($Rows)
+    $filtered = if ([string]::IsNullOrWhiteSpace($AppId)) {
+        $all
+    } else {
+        @($all | Where-Object { $_.AppId -ceq $AppId })
+    }
+    $selCnt = @($filtered | Where-Object { $_.Route -eq 'SelectedGroup' }).Count
+    $dirCnt = @($filtered | Where-Object { $_.Route -eq 'Direct' }).Count
+    $othCnt = @($filtered | Where-Object { $_.Route -eq 'OtherProxy' }).Count
+    return [PSCustomObject]@{
+        Rows          = $filtered
+        TotalCount    = $filtered.Count
+        SelectedCount = $selCnt
+        DirectCount   = $dirCnt
+        OtherCount    = $othCnt
+    }
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 # ======================== 命令行模式入口 ========================
@@ -2540,11 +2559,15 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock x:Name="RoutesStatusText" Text="等待读取 Clash 活跃连接快照..." FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
-                            <Button x:Name="CloseAppConnsBtn" Grid.Column="1" Content="仅清守护旧连接" Style="{StaticResource BtnPill}" Padding="9,3" FontSize="11.5" Margin="0,0,6,0"
+                            <TextBlock x:Name="RoutesStatusText" Text="等待读取 Clash 活跃连接快照..." FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,6,0"/>
+                            <Button x:Name="ClearRouteFilterBtn" Grid.Column="1" Content="全部 ✕" Style="{StaticResource BtnPill}" Padding="8,3" FontSize="11" Margin="0,0,5,0"
+                                    Visibility="Collapsed" Background="#0E253A" BorderBrush="#2563EB" Foreground="#7DD3FC"
+                                    ToolTip="点击清除单软件筛选，查看全部守护软件连接"/>
+                            <Button x:Name="CloseAppConnsBtn" Grid.Column="2" Content="仅清守护旧连接" Style="{StaticResource BtnPill}" Padding="9,3" FontSize="11.5" Margin="0,0,5,0"
                                     ToolTip="不换节点，仅关闭已确认归属守护软件的旧连接（不打断浏览器等其他软件）"/>
-                            <Button x:Name="RefreshRoutesBtn" Grid.Column="2" Content="刷新连接快照" Style="{StaticResource BtnPill}" Padding="9,3" FontSize="11.5"/>
+                            <Button x:Name="RefreshRoutesBtn" Grid.Column="3" Content="刷新连接快照" Style="{StaticResource BtnPill}" Padding="9,3" FontSize="11.5"/>
                         </Grid>
                         <Border Background="#070A10" BorderBrush="#182233" BorderThickness="1" CornerRadius="8" Padding="8,6">
                             <Grid>
@@ -2730,8 +2753,9 @@ $drawerHintText    = $window.FindName('DrawerHintText')
 $panelRoutes       = $window.FindName('PanelRoutes')
 $panelPlan         = $window.FindName('PanelPlan')
 $panelTools        = $window.FindName('PanelTools')
-$routesStatusText  = $window.FindName('RoutesStatusText')
-$closeAppConnsBtn  = $window.FindName('CloseAppConnsBtn')
+$routesStatusText    = $window.FindName('RoutesStatusText')
+$clearRouteFilterBtn = $window.FindName('ClearRouteFilterBtn')
+$closeAppConnsBtn    = $window.FindName('CloseAppConnsBtn')
 $refreshRoutesBtn  = $window.FindName('RefreshRoutesBtn')
 $routesEmptyText   = $window.FindName('RoutesEmptyText')
 $routesListControl = $window.FindName('RoutesListControl')
@@ -2786,6 +2810,9 @@ $script:probeByApp = @{}
 $script:lastDiag = $null
 $script:lastPlan = $null
 $script:lastRouteRows = @()
+$script:lastConnectionsAvailable = $true
+$script:routeFilterAppId = ''
+$script:routeFilterAppName = ''
 $script:activeDrawerTab = 'Routes'
 $script:updatingUi = $false
 
@@ -3015,20 +3042,8 @@ function Refresh-AppCards {
         }
         $appCardsControl.ItemsSource = $cards
         $script:lastRouteRows = @($routeItems)
-        $routesListControl.ItemsSource = $routeItems
-
-        if (-not $snap.ConnectionsAvailable) {
-            $routesStatusText.Text = '连接快照读取失败（无法连接 Clash /connections 接口）'
-            $routesEmptyText.Text = '未能读取 Clash 连接记录，请检查 Clash Verge 运行状态'
-            $routesEmptyText.Visibility = [Windows.Visibility]::Visible
-        } elseif ($routeItems.Count -eq 0) {
-            $routesStatusText.Text = "连接快照正常 · 当前策略组「$($script:routeState.Group)」下暂无守护软件活跃连接"
-            $routesEmptyText.Text = '守护软件当前空闲，暂无活跃连接（属于正常现象）'
-            $routesEmptyText.Visibility = [Windows.Visibility]::Visible
-        } else {
-            $routesStatusText.Text = "已捕获 $($routeItems.Count) 条连接快照 · 策略组「$($script:routeState.Group)」"
-            $routesEmptyText.Visibility = [Windows.Visibility]::Collapsed
-        }
+        $script:lastConnectionsAvailable = [bool]$snap.ConnectionsAvailable
+        Apply-RoutesListView
         Update-DrawerToggleLabel
 
         if ($script:routeState) {
@@ -3040,6 +3055,45 @@ function Refresh-AppCards {
     }
     finally {
         $script:updatingUi = $false
+    }
+}
+
+function Apply-RoutesListView {
+    $res = Filter-RouteRows $script:lastRouteRows $script:routeFilterAppId
+    $view = [Collections.ObjectModel.ObservableCollection[object]]::new()
+    foreach ($r in $res.Rows) { [void]$view.Add($r) }
+    $routesListControl.ItemsSource = $view
+
+    if ([string]::IsNullOrWhiteSpace($script:routeFilterAppId)) {
+        $clearRouteFilterBtn.Visibility = [Windows.Visibility]::Collapsed
+    } else {
+        $clearRouteFilterBtn.Content = "$($script:routeFilterAppName) ✕"
+        $clearRouteFilterBtn.Visibility = [Windows.Visibility]::Visible
+    }
+
+    if (-not $script:lastConnectionsAvailable) {
+        $routesStatusText.Text = '连接快照读取失败（无法连接 Clash /connections 接口）'
+        $routesEmptyText.Text = '未能读取 Clash 连接记录，请检查 Clash Verge 运行状态'
+        $routesEmptyText.Visibility = [Windows.Visibility]::Visible
+    } elseif ($res.TotalCount -eq 0) {
+        if ([string]::IsNullOrWhiteSpace($script:routeFilterAppId)) {
+            $grpTxt = if ($script:routeState) { $script:routeState.Group } else { '-' }
+            $routesStatusText.Text = "连接快照正常 · 当前策略组「$grpTxt」下暂无守护软件活跃连接"
+            $routesEmptyText.Text = '守护软件当前空闲，暂无活跃连接（属于正常现象）'
+        } else {
+            $routesStatusText.Text = "$($script:routeFilterAppName)：当前暂无活跃连接"
+            $routesEmptyText.Text = "$($script:routeFilterAppName) 当前空闲（点击上方「✕」查看全部软件）"
+        }
+        $routesEmptyText.Visibility = [Windows.Visibility]::Visible
+    } else {
+        $parts = @()
+        if ($res.SelectedCount -gt 0) { $parts += "当前组 $($res.SelectedCount)" }
+        if ($res.DirectCount -gt 0) { $parts += "直连 $($res.DirectCount)" }
+        if ($res.OtherCount -gt 0) { $parts += "他组 $($res.OtherCount)" }
+        $detail = if ($parts.Count -gt 0) { "（$($parts -join ' · ')）" } else { '' }
+        $prefix = if ([string]::IsNullOrWhiteSpace($script:routeFilterAppId)) { "共 $($res.TotalCount) 条快照" } else { "$($script:routeFilterAppName)：$($res.TotalCount) 条" }
+        $routesStatusText.Text = "$prefix$detail"
+        $routesEmptyText.Visibility = [Windows.Visibility]::Collapsed
     }
 }
 
@@ -3363,6 +3417,10 @@ $appCardsControl.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent
     if ($src -is [Windows.Controls.Button] -and $src.Tag) {
         $tagStr = [string]$src.Tag
         if ($tagStr.StartsWith('route::')) {
+            $appId = $tagStr.Substring(7)
+            $appObj = $script:managedApps | Where-Object { $_.Id -ceq $appId } | Select-Object -First 1
+            $script:routeFilterAppId = $appId
+            $script:routeFilterAppName = if ($appObj) { [string]$appObj.Name } else { $appId }
             [void](Refresh-AppCards)
             Set-DrawerTab 'Routes' -EnsureOpen
             return
@@ -3462,6 +3520,11 @@ $executePlanBtn.Add_Click({ Invoke-UiQuickFix })
 $planLinkBtn.Add_Click({ Run-ReadOnlyPlanPreview })
 $refreshPlanBtn.Add_Click({ Run-ReadOnlyPlanPreview })
 $refreshRoutesBtn.Add_Click({ [void](Refresh-AppCards) })
+$clearRouteFilterBtn.Add_Click({
+    $script:routeFilterAppId = ''
+    $script:routeFilterAppName = ''
+    Apply-RoutesListView
+})
 $routesListControl.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler]{
     param($sender, $e)
     if ($script:updatingUi -or $null -eq $script:routeState) { return }
