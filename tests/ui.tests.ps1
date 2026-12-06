@@ -249,5 +249,20 @@ Run-Test 'Normalize-QuickProbeUrl prepends https and rejects blank or non-http s
     }
 }
 
+Run-Test 'Route evidence summary exposes ConnIds only for verified ownership, never HostHint' {
+    $rec = [PSCustomObject]@{
+        AppId = 'codex'; Name = 'Codex'; ConnectionsAvailable = $true; RunningCount = 2
+        HostHintConns = 1; ProcessHintConns = 0
+        RouteEvidence = @(
+            [PSCustomObject]@{ Id = 'conn-a'; Evidence = 'SocketOwner'; Route = 'SelectedGroup'; Host = 'ws.chatgpt.com'; Rule = 'Match'; RulePayload = ''; Chains = @('JP-01') }
+            [PSCustomObject]@{ Id = 'conn-b'; Evidence = 'SocketOwner'; Route = 'SelectedGroup'; Host = 'ws.chatgpt.com'; Rule = 'Match'; RulePayload = ''; Chains = @('JP-01') }
+            [PSCustomObject]@{ Id = 'conn-hint'; Evidence = 'HostHint'; Route = 'SelectedGroup'; Host = 'cdn.openai.com'; Rule = 'Match'; RulePayload = ''; Chains = @('JP-01') }
+        )
+    }
+    $sum = Get-RouteEvidenceSummary $rec
+    Assert-Equal $sum.Rows[0].ConnIds.Length 2 'Verified SocketOwner group must carry both connection IDs'
+    Assert-Equal $sum.Rows[1].ConnIds.Length 0 'Unverified HostHint row must NOT carry closable connection IDs'
+}
+
 Write-Host "$script:passed passed, $script:failed failed."
 if ($script:failed -gt 0) { exit 1 }

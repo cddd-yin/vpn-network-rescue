@@ -1494,9 +1494,13 @@ function Get-RouteEvidenceSummary($Recognition) {
         $hostVal = if ($r.Host) { [string]$r.Host } else { '-' }
         $ruleOut = if ($ruleText) { $ruleText } else { '-' }
         $gKey = "$($r.Route)|$($r.Evidence)|$hostVal|$ruleOut|$chainText"
+        $verifiableId = if (($r.Evidence -in 'SocketOwner', 'ClashProcess') -and $r.PSObject.Properties['Id'] -and -not [string]::IsNullOrWhiteSpace([string]$r.Id)) { [string]$r.Id } else { $null }
         if ($grouped.Contains($gKey)) {
             $grouped[$gKey].Count++
+            if ($verifiableId) { [void]$grouped[$gKey].ConnIds.Add($verifiableId) }
         } else {
+            $idList = [Collections.Generic.List[string]]::new()
+            if ($verifiableId) { [void]$idList.Add($verifiableId) }
             $grouped[$gKey] = [PSCustomObject]@{
                 AppId      = [string]$Recognition.AppId
                 AppName    = [string]$Recognition.Name
@@ -1508,6 +1512,7 @@ function Get-RouteEvidenceSummary($Recognition) {
                 RuleText   = $ruleOut
                 ChainText  = $chainText
                 Count      = 1
+                ConnIds    = $idList
             }
         }
     }
@@ -1526,6 +1531,7 @@ function Get-RouteEvidenceSummary($Recognition) {
                 RuleText    = $entry.RuleText
                 ChainText   = $entry.ChainText
                 Count       = $entry.Count
+                ConnIds     = [string[]]$entry.ConnIds.ToArray()
             }
         }
     )
@@ -1718,6 +1724,17 @@ function Normalize-QuickProbeUrl([string]$RawUrl) {
         throw '网址格式无效，请输入有效的域名或 http/https 链接。'
     }
     return $parsed.AbsoluteUri
+}
+
+function Close-ClashConnectionIds($State, [string[]]$Ids) {
+    $unique = @($Ids | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    $closed = 0
+    foreach ($cid in $unique) {
+        if (Invoke-Clash $State.Pipe DELETE "/connections/$([Uri]::EscapeDataString($cid))") {
+            $closed++
+        }
+    }
+    return $closed
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -2516,16 +2533,20 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                                                             <ColumnDefinition Width="64"/>
                                                             <ColumnDefinition Width="62"/>
                                                             <ColumnDefinition Width="*"/>
+                                                            <ColumnDefinition Width="26"/>
                                                         </Grid.ColumnDefinitions>
                                                         <TextBlock Text="{Binding AppName}" FontSize="11.5" FontWeight="SemiBold" Foreground="#E2E8F0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                                                         <Border Grid.Column="1" Background="{Binding RouteBg}" BorderBrush="{Binding RouteBd}" BorderThickness="1" CornerRadius="4" Padding="5,1" HorizontalAlignment="Left" VerticalAlignment="Center">
                                                             <TextBlock Text="{Binding RouteLabel}" FontSize="10.5" Foreground="{Binding RouteFg}"/>
                                                         </Border>
                                                         <TextBlock Grid.Column="2" Text="{Binding EvLabel}" FontSize="10.5" Foreground="#64748B" VerticalAlignment="Center"/>
-                                                        <StackPanel Grid.Column="3" VerticalAlignment="Center">
+                                                        <StackPanel Grid.Column="3" VerticalAlignment="Center" Margin="0,0,4,0">
                                                             <TextBlock Text="{Binding HostDisplay}" FontSize="11" Foreground="#CBD5E1" FontFamily="Consolas, Microsoft YaHei UI" TextTrimming="CharacterEllipsis"/>
                                                             <TextBlock Text="{Binding RuleAndChain}" FontSize="10.5" Foreground="#64748B" FontFamily="Consolas, Microsoft YaHei UI" TextTrimming="CharacterEllipsis"/>
                                                         </StackPanel>
+                                                        <Button Grid.Column="4" Content="✕" Tag="{Binding CloseRowTag}" Style="{StaticResource BtnWindowCtrl}"
+                                                                Width="22" Height="22" FontSize="10" Foreground="#64748B" VerticalAlignment="Center"
+                                                                Visibility="{Binding CloseRowVis}" ToolTip="{Binding CloseRowTip}"/>
                                                     </Grid>
                                                 </Border>
                                             </DataTemplate>
@@ -2903,6 +2924,7 @@ function Refresh-AppCards {
                     default         { 'Idle' }
                 }
                 $rtBrush = Get-ToneBrushes $rtTone
+                $canCloseRow = ($row.ConnIds -and $row.ConnIds.Length -gt 0)
                 [void]$routeItems.Add([PSCustomObject]@{
                     AppId        = $row.AppId
                     AppName      = $row.AppName
@@ -2917,6 +2939,10 @@ function Refresh-AppCards {
                     RuleText     = $row.RuleText
                     ChainText    = $row.ChainText
                     RuleAndChain = "$($row.RuleText)  ·  $($row.ChainText)"
+                    ConnIds      = $row.ConnIds
+                    CloseRowTag  = if ($canCloseRow) { $row } else { $null }
+                    CloseRowVis  = if ($canCloseRow) { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed }
+                    CloseRowTip  = if ($canCloseRow) { "仅关闭 $($row.Host) 下已确认归属的 $($row.ConnIds.Length) 条连接" } else { '' }
                 })
             }
 
@@ -3407,6 +3433,27 @@ $executePlanBtn.Add_Click({ Invoke-UiQuickFix })
 $planLinkBtn.Add_Click({ Run-ReadOnlyPlanPreview })
 $refreshPlanBtn.Add_Click({ Run-ReadOnlyPlanPreview })
 $refreshRoutesBtn.Add_Click({ [void](Refresh-AppCards) })
+$routesListControl.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler]{
+    param($sender, $e)
+    if ($script:updatingUi -or $null -eq $script:routeState) { return }
+    $src = $e.OriginalSource
+    if ($src -is [Windows.Controls.Button] -and $src.Tag -and $src.Tag.PSObject.Properties['ConnIds']) {
+        $row = $src.Tag
+        Set-Busy $true
+        try {
+            $closed = Close-ClashConnectionIds $script:routeState $row.ConnIds
+            [void](Refresh-AppCards)
+            $msg = "已精准关闭 $($row.AppName) → $($row.Host) 共 $closed 条连接"
+            Set-HeroVisual 'Ok' '单域旧连接已清理' $msg
+            $logConsole.Text = "[单域清连] $msg"
+        }
+        catch {
+            Set-HeroVisual 'Err' '关闭单域连接失败' $_.Exception.Message
+            $logConsole.Text = $_.Exception.Message
+        }
+        finally { Set-Busy $false }
+    }
+})
 $closeAppConnsBtn.Add_Click({
     if ($null -eq $script:routeState) { Run-FullHealthCheck; return }
     Set-Busy $true
