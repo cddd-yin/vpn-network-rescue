@@ -2362,6 +2362,7 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <TextBlock Text="当前线路" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" Margin="2,0,9,0"/>
                         <ComboBox x:Name="NodesCombo" Grid.Column="1" Style="{StaticResource DarkCombo}" Height="31" Margin="0,0,6,0"
@@ -2384,10 +2385,11 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                                 </DataTemplate>
                             </ComboBox.ItemTemplate>
                         </ComboBox>
-                        <Button x:Name="FavNodeBtn" Grid.Column="2" Content="☆" Style="{StaticResource BtnPill}" Width="31" Height="31" Padding="0" Margin="0,0,6,0"
+                        <Button x:Name="FavNodeBtn" Grid.Column="2" Content="☆" Style="{StaticResource BtnPill}" Width="31" Height="31" Padding="0" Margin="0,0,5,0"
                                 FontSize="13.5" ToolTip="收藏 / 取消置顶当前节点（收藏节点自动排在列表顶部）"/>
-                        <Button x:Name="SpeedBtn" Grid.Column="3" Content="测速排序" Style="{StaticResource BtnPill}" Height="31" Margin="0,0,6,0" ToolTip="并发测出全部手动组节点延迟并排序"/>
-                        <Button x:Name="ReconnectBtn" Grid.Column="4" Content="刷新重连" Style="{StaticResource BtnPill}" Height="31" ToolTip="不换节点，仅清理旧连接并刷新 DNS"/>
+                        <Button x:Name="SpeedBtn" Grid.Column="3" Content="测速" Style="{StaticResource BtnPill}" Height="31" Padding="10,5" Margin="0,0,5,0" ToolTip="并发测出全部手动组节点延迟并排序"/>
+                        <Button x:Name="FastestBtn" Grid.Column="4" Content="⚡ 选最快" Style="{StaticResource BtnPill}" Height="31" Padding="10,5" Margin="0,0,5,0" ToolTip="并发测速并一键切换到延迟最低的可用非港节点"/>
+                        <Button x:Name="ReconnectBtn" Grid.Column="5" Content="重连" Style="{StaticResource BtnPill}" Height="31" Padding="10,5" ToolTip="不换节点，仅清理旧连接并刷新 DNS"/>
                     </Grid>
                     <!-- Whisper-quiet inline node filter strip -->
                     <Grid Margin="0,7,0,0">
@@ -2712,6 +2714,7 @@ $filterAliveCheck  = $window.FindName('FilterAliveCheck')
 $sortFastCheck     = $window.FindName('SortFastCheck')
 $nodeCountLabel    = $window.FindName('NodeCountLabel')
 $speedBtn          = $window.FindName('SpeedBtn')
+$fastestBtn        = $window.FindName('FastestBtn')
 $reconnectBtn      = $window.FindName('ReconnectBtn')
 $scanBtn           = $window.FindName('ScanBtn')
 $importBtn         = $window.FindName('ImportBtn')
@@ -2918,7 +2921,7 @@ function Apply-PlanPresentation($Plan) {
 
 function Set-Busy([bool]$Busy) {
     $window.Cursor = if ($Busy) { [Windows.Input.Cursors]::Wait } else { [Windows.Input.Cursors]::Arrow }
-    foreach ($c in @($quickFixBtn, $planLinkBtn, $nodesCombo, $speedBtn, $reconnectBtn, $scanBtn, $importBtn, $checkBtn, $groupCombo, $modeBtn, $dnsBtn, $quickUrlBtn, $closeAppConnsBtn, $refreshRoutesBtn, $refreshPlanBtn, $executePlanBtn)) {
+    foreach ($c in @($quickFixBtn, $planLinkBtn, $nodesCombo, $speedBtn, $fastestBtn, $reconnectBtn, $scanBtn, $importBtn, $checkBtn, $groupCombo, $modeBtn, $dnsBtn, $quickUrlBtn, $closeAppConnsBtn, $refreshRoutesBtn, $refreshPlanBtn, $executePlanBtn)) {
         $c.IsEnabled = -not $Busy
     }
     Invoke-UiPump
@@ -3570,6 +3573,33 @@ $speedBtn.Add_Click({
         Set-HeroVisual 'Ok' "测速完成 · $okCount 个节点可用" '点开下方「当前线路」下拉框，节点已按推荐与延迟从快到慢排好序'
     }
     catch { Set-HeroVisual 'Err' '测速未完成' $_.Exception.Message }
+    finally { Set-Busy $false }
+})
+
+$fastestBtn.Add_Click({
+    if ($null -eq $script:routeState) { Run-FullHealthCheck; if ($null -eq $script:routeState) { return } }
+    Set-Busy $true
+    Set-HeroVisual 'Busy' '正在测速并挑选最快非港节点...' '并发测试全部手动组节点，自动跳过香港与超时节点并切换'
+    try {
+        $tested = Invoke-GroupSpeedtest $script:routeState
+        $best = Select-FastestNonHkNode $tested.Items
+        if ($null -eq $best) {
+            Apply-RouteState $tested
+            Set-HeroVisual 'Warn' '未找到可用非港节点' '全部非港节点均超时或不可达，可查看下拉列表手动选择或点「⚡ 一键自动修复」'
+            return
+        }
+        if ($best.Name -ceq $tested.Current) {
+            Apply-RouteState $tested
+            Set-HeroVisual 'Ok' "当前已是最快非港节点 · $($best.DelayMs) ms" "$($best.Name) 已是当前策略组延迟最低的可用非港节点"
+            $logConsole.Text = "[选最快非港] 当前已是最佳：$($best.Name) ($($best.DelayMs) ms)"
+            return
+        }
+        $enabledApps = @($script:managedApps | Where-Object { $_.Enabled })
+        $msg = Set-Route $tested $best.Name ([bool]$cleanAllCheck.IsChecked) $enabledApps
+        $logConsole.Text = "[选最快非港] 已切换到 $($best.Name) ($($best.DelayMs) ms)`r`n$msg"
+        Run-FullHealthCheck
+    }
+    catch { Set-HeroVisual 'Err' '选最快节点失败' $_.Exception.Message }
     finally { Set-Busy $false }
 })
 
