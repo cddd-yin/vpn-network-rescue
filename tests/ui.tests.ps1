@@ -264,5 +264,21 @@ Run-Test 'Route evidence summary exposes ConnIds only for verified ownership, ne
     Assert-Equal $sum.Rows[1].ConnIds.Length 0 'Unverified HostHint row must NOT carry closable connection IDs'
 }
 
+Run-Test 'Select-FastestNonHkNode skips HK, dead, and ReconnectOnly nodes unless fallback enabled' {
+    $nodes = @(
+        [PSCustomObject]@{ Name = '香港01'; DelayMs = 35; ReconnectOnly = $false }
+        [PSCustomObject]@{ Name = 'AUTO';   DelayMs = 20; ReconnectOnly = $true }
+        [PSCustomObject]@{ Name = 'US-Dead'; DelayMs = -1; ReconnectOnly = $false }
+        [PSCustomObject]@{ Name = 'JP-02';  DelayMs = 88; ReconnectOnly = $false }
+        [PSCustomObject]@{ Name = 'SG-01';  DelayMs = 140; ReconnectOnly = $false }
+    )
+    $best = Select-FastestNonHkNode $nodes
+    Assert-Equal $best.Name 'JP-02' 'Should pick fastest alive non-HK manual node'
+
+    $hkOnly = @([PSCustomObject]@{ Name = '香港专线'; DelayMs = 40; ReconnectOnly = $false })
+    Assert-True ($null -eq (Select-FastestNonHkNode $hkOnly)) 'Should return null without fallback when only HK is alive'
+    Assert-Equal (Select-FastestNonHkNode $hkOnly -AllowHkFallback).Name '香港专线' 'Should return HK when fallback explicitly enabled'
+}
+
 Write-Host "$script:passed passed, $script:failed failed."
 if ($script:failed -gt 0) { exit 1 }

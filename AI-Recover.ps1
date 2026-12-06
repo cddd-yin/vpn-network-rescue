@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Window', 'Status', 'Routes', 'Diagnose', 'Plan', 'Speedtest', 'Switch', 'AutoSwitch', 'QuickFix', 'CleanAppConns', 'ListApps', 'ScanApps', 'ImportApp', 'RemoveApp', 'InstallShortcut', 'RenderPreview')]
+    [ValidateSet('Window', 'Status', 'Routes', 'Diagnose', 'Plan', 'Speedtest', 'Switch', 'AutoSwitch', 'FastestSwitch', 'QuickFix', 'CleanAppConns', 'ListApps', 'ScanApps', 'ImportApp', 'RemoveApp', 'InstallShortcut', 'RenderPreview')]
     [string]$Mode = 'Window',
     [string]$Group = '',
     [string]$Node = '',
@@ -1726,6 +1726,15 @@ function Normalize-QuickProbeUrl([string]$RawUrl) {
     return $parsed.AbsoluteUri
 }
 
+function Select-FastestNonHkNode($Items, [switch]$AllowHkFallback) {
+    $alive = @($Items | Where-Object { -not $_.ReconnectOnly -and $null -ne $_.DelayMs -and [int]$_.DelayMs -gt 0 })
+    if ($alive.Count -eq 0) { return $null }
+    $nonHk = @($alive | Where-Object { $_.Name -notmatch '香港' } | Sort-Object { [int]$_.DelayMs }, Name)
+    if ($nonHk.Count -gt 0) { return $nonHk[0] }
+    if ($AllowHkFallback) { return ($alive | Sort-Object { [int]$_.DelayMs }, Name | Select-Object -First 1) }
+    return $null
+}
+
 function Close-ClashConnectionIds($State, [string[]]$Ids) {
     $unique = @($Ids | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
     $closed = 0
@@ -1828,6 +1837,23 @@ if ($Mode -eq 'AutoSwitch') {
     $cleanAll = if ($PSBoundParameters.ContainsKey('CleanAllGroupConns')) { [bool]$CleanAllGroupConns } else { $true }
     $enabledApps = @(Load-ManagedApps | Where-Object { $_.Enabled })
     Invoke-AutoSelectBest (Get-RouteState $Group) $enabledApps $cleanAll | ConvertTo-Json -Depth 4
+    return
+}
+if ($Mode -eq 'FastestSwitch') {
+    $cleanAll = if ($PSBoundParameters.ContainsKey('CleanAllGroupConns')) { [bool]$CleanAllGroupConns } else { $true }
+    $enabledApps = @(Load-ManagedApps | Where-Object { $_.Enabled })
+    $before = Get-RouteState $Group
+    $tested = Invoke-GroupSpeedtest $before
+    $best = Select-FastestNonHkNode $tested.Items
+    if ($null -eq $best) { throw '未测出可用的非香港节点，已保持当前线路。' }
+    $msg = Set-Route $tested $best.Name $cleanAll $enabledApps
+    [PSCustomObject]@{
+        Group    = $tested.Group
+        Previous = $before.Current
+        Selected = $best.Name
+        DelayMs  = [int]$best.DelayMs
+        Message  = $msg
+    } | ConvertTo-Json -Depth 3
     return
 }
 if ($Mode -eq 'Plan') {
