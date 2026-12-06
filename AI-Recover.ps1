@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Window', 'Status', 'Diagnose', 'Speedtest', 'Switch', 'AutoSwitch', 'QuickFix', 'ListApps', 'ScanApps', 'ImportApp', 'RemoveApp', 'InstallShortcut', 'RenderPreview')]
+    [ValidateSet('Window', 'Status', 'Routes', 'Diagnose', 'Speedtest', 'Switch', 'AutoSwitch', 'QuickFix', 'ListApps', 'ScanApps', 'ImportApp', 'RemoveApp', 'InstallShortcut', 'RenderPreview')]
     [string]$Mode = 'Window',
     [string]$Group = '',
     [string]$Node = '',
@@ -18,7 +18,6 @@ $clashConfig = Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev
 $appsFile = Join-Path $PSScriptRoot 'apps.json'
 $iconFile = Join-Path $PSScriptRoot 'app.ico'
 $preferredNodes = @('🇸🇬新加坡专线03|BGP|流媒体', '🇯🇵日本专线03|BGP|流媒体')
-$loopback = @('127.0.0.1', '::1', '::ffff:127.0.0.1')
 $script:wpfWindow = $null
 $script:iconCache = @{}
 
@@ -272,21 +271,35 @@ function Get-SafeInstallPrefix([string]$ExePath) {
     return (ConvertTo-PortablePath $dir)
 }
 
-function Test-ProcessMatchesApp($ProcInfo, $App) {
+function Test-ProcessMatchesApp($ProcInfo, $App, [switch]$RequireRegisteredPath) {
     if ($null -eq $ProcInfo) { return $false }
     if ($ProcInfo.Path) {
         foreach ($rawPfx in $App.PathPrefixes) {
             $pfx = Expand-PortablePath $rawPfx
-            if ($pfx -and $ProcInfo.Path.StartsWith($pfx, [StringComparison]::OrdinalIgnoreCase)) {
+            if (!$pfx) { continue }
+            if ($pfx.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
+                if ($ProcInfo.Path -ieq $pfx) { return $true }
+            } elseif ($ProcInfo.Path.StartsWith($pfx, [StringComparison]::OrdinalIgnoreCase) -and
+                (!$RequireRegisteredPath -or $ProcInfo.Name -iin $App.ProcessNames)) {
                 return $true
             }
         }
     }
+    if ($RequireRegisteredPath -and @($App.PathPrefixes | Where-Object { $_ }).Count) { return $false }
     foreach ($pn in $App.ProcessNames) {
-        if ($pn -in @('node', 'python', 'powershell', 'pwsh', 'cmd', 'conhost')) { continue }
+        if ($pn -in @('node', 'python', 'powershell', 'pwsh', 'cmd', 'conhost', 'language_server', 'language_server_windows_x64')) { continue }
         if ($ProcInfo.Name -ieq $pn) { return $true }
     }
     return $false
+}
+
+function Get-LoopbackSocketKey([string]$Address, [string]$Port) {
+    $ip = $null
+    $number = 0
+    if (![Net.IPAddress]::TryParse($Address, [ref]$ip) -or
+        ![int]::TryParse($Port, [ref]$number) -or $number -lt 1 -or $number -gt 65535) { return }
+    if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
+    if ([Net.IPAddress]::IsLoopback($ip)) { return "$ip|$number" }
 }
 
 function Get-LiveNetworkSnapshot($State) {
@@ -298,88 +311,168 @@ function Get-LiveNetworkSnapshot($State) {
 
     $portToPid = @{}
     if ($State -and $State.Port -gt 0) {
-        Get-NetTCPConnection -RemotePort $State.Port -State Established -ErrorAction SilentlyContinue |
-            Where-Object { $_.RemoteAddress -in $loopback } |
-            ForEach-Object { $portToPid[[int]$_.LocalPort] = [int]$_.OwningProcess }
+        foreach ($socket in (Get-NetTCPConnection -RemotePort $State.Port -State Established -ErrorAction SilentlyContinue)) {
+            $inbound = Get-LoopbackSocketKey $socket.RemoteAddress $socket.RemotePort
+            if (!$inbound) { continue }
+            $source = Get-LoopbackSocketKey $socket.LocalAddress $socket.LocalPort
+            if ($source) { $portToPid["$source>$inbound"] = [int]$socket.OwningProcess }
+        }
     }
 
     $conns = @()
+    $available = $false
     if ($State -and $State.Pipe) {
-        try { $conns = @((Invoke-Clash $State.Pipe GET '/connections').connections) } catch { $conns = @() }
+        try {
+            $response = Invoke-Clash $State.Pipe GET '/connections'
+            if ($response.PSObject.Properties['connections']) {
+                $conns = @($response.connections | Where-Object { $_ })
+                $available = $true
+            }
+        }
+        catch { }
     }
 
-    return [PSCustomObject]@{
-        Procs     = $allProcs
-        PortToPid = $portToPid
-        Conns     = $conns
+    [PSCustomObject]@{
+        Procs                = $allProcs
+        PortToPid            = $portToPid
+        Conns                = $conns
+        ConnectionsAvailable = $available
     }
 }
 
+function Get-AppConnectionEvidence($Metadata, $Snapshot, $App) {
+    $key = if ($Metadata.network -eq 'tcp') {
+        $source = Get-LoopbackSocketKey $Metadata.sourceIP $Metadata.sourcePort
+        $inbound = Get-LoopbackSocketKey $Metadata.inboundIP $Metadata.inboundPort
+        if ($source -and $inbound) { "$source>$inbound" }
+    }
+    $socketOwner = if ($key -and $Snapshot.PortToPid.ContainsKey($key)) {
+        $Snapshot.Procs[$Snapshot.PortToPid[$key]]
+    }
+    $clashOwner = if ($Metadata.processPath -or $Metadata.process) {
+        $procName = if ($Metadata.process) { $Metadata.process } else { $Metadata.processPath }
+        [PSCustomObject]@{
+            Name = [IO.Path]::GetFileName([string]$procName) -replace '\.exe$', ''
+            Path = [string]$Metadata.processPath
+        }
+    }
+
+    if ($socketOwner -or $clashOwner) {
+        foreach ($process in @($socketOwner, $clashOwner)) {
+            if (!$process) { continue }
+            if (!(Test-ProcessMatchesApp $process $App -RequireRegisteredPath:([bool]$process.Path))) { return }
+        }
+        if ($socketOwner -and (Test-ProcessMatchesApp $socketOwner $App -RequireRegisteredPath)) {
+            return 'SocketOwner'
+        }
+        if ($clashOwner -and (Test-ProcessMatchesApp $clashOwner $App -RequireRegisteredPath)) {
+            return 'ClashProcess'
+        }
+        return 'ProcessHint'
+    }
+
+    if ($Metadata.host -and $App.HostRegex -and $Metadata.host -match $App.HostRegex) { return 'HostHint' }
+}
+
 function Get-AppLiveRecognition($App, $Snapshot, $State) {
-    $matchedPids = [Collections.Generic.HashSet[int]]::new()
-    $sampleExe = ''
-    foreach ($kv in $Snapshot.Procs.GetEnumerator()) {
-        if (Test-ProcessMatchesApp $kv.Value $App) {
-            [void]$matchedPids.Add($kv.Key)
-            if (-not $sampleExe -and $kv.Value.Path) { $sampleExe = $kv.Value.Path }
+    $running = @($Snapshot.Procs.Values | Where-Object { Test-ProcessMatchesApp $_ $App })
+    $sampleExe = ($running | Where-Object Path | Select-Object -First 1).Path
+    $routes = @(
+        foreach ($c in $Snapshot.Conns) {
+            if (!$c.metadata) { continue }
+            $evidence = Get-AppConnectionEvidence $c.metadata $Snapshot $App
+            if (!$evidence) { continue }
+            $chains = @($c.chains | Where-Object { $_ })
+            $route = if (!$chains.Count) { 'Unknown' }
+                elseif ($chains[0] -ceq 'DIRECT' -or $chains[0] -cin $State.DirectNodes) { 'Direct' }
+                elseif ($State.Group -and $State.Group -cin $chains) { 'SelectedGroup' }
+                else { 'OtherProxy' }
+            [PSCustomObject]@{
+                Id          = [string]$c.id
+                Evidence    = $evidence
+                Route       = $route
+                Host        = [string]$c.metadata.host
+                Rule        = [string]$c.rule
+                RulePayload = [string]$c.rulePayload
+                Chains      = $chains
+            }
         }
-    }
+    )
+    $owned = @($routes | Where-Object Evidence -In 'SocketOwner', 'ClashProcess')
+    $hostHintCount = @($routes | Where-Object Evidence -EQ 'HostHint').Count
+    $processHintCount = $routes.Count - $owned.Count - $hostHintCount
+    $proxyConns = @($owned | Where-Object Route -In 'SelectedGroup', 'OtherProxy').Count
+    $directConns = @($owned | Where-Object Route -EQ 'Direct').Count
+    $hostArr = @($owned | Where-Object Host | Select-Object -ExpandProperty Host -Unique)
 
-    $proxyConns = 0
-    $directConns = 0
-    $connIds = [Collections.Generic.List[string]]::new()
-    $hosts = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-
-    foreach ($c in $Snapshot.Conns) {
-        $m = $c.metadata
-        $sp = [int]$m.sourcePort
-        $ownerPid = if ($Snapshot.PortToPid.ContainsKey($sp)) { $Snapshot.PortToPid[$sp] } else { 0 }
-        $hostStr = [string]$m.host
-
-        $byPid = ($ownerPid -gt 0) -and $matchedPids.Contains($ownerPid)
-        $byHost = (-not $byPid) -and (-not [string]::IsNullOrWhiteSpace($App.HostRegex)) -and ($hostStr -match $App.HostRegex)
-
-        if ($byPid -or $byHost) {
-            [void]$connIds.Add([string]$c.id)
-            if ($hostStr) { [void]$hosts.Add($hostStr) }
-            $isDirect = ($c.chains.Count -gt 0 -and $c.chains[0] -eq 'DIRECT')
-            if ($isDirect) { $directConns++ } else { $proxyConns++ }
-        }
-    }
-
-    $hostArr = @($hosts)
-    $humanSub = if ($proxyConns -gt 0 -and $directConns -gt 0) {
-        "正在加速 · $proxyConns 条走代理（另有 $directConns 条直连）"
+    $humanSub = if (!$Snapshot.ConnectionsAvailable) {
+        '暂时无法读取 Clash 连接记录'
+    } elseif ($proxyConns -gt 0 -and $directConns -gt 0) {
+        "已确认 $proxyConns 条走代理，$directConns 条由规则选择直连"
     } elseif ($proxyConns -gt 0) {
-        $domHint = if ($hostArr.Count -gt 0) { " · 正在访问 $($hostArr[0])" } else { '' }
-        "正在加速 · $proxyConns 条活跃连接$domHint"
+        "已确认 $proxyConns 条走代理"
     } elseif ($directConns -gt 0) {
-        "注意：检测到 $directConns 条连接未走代理（建议开启 Clash TUN）"
-    } elseif ($matchedPids.Count -gt 0) {
-        '软件运行中 · 当前无外网请求'
+        "已确认 $directConns 条由规则选择直连"
+    } elseif ($owned.Count) {
+        "已确认 $($owned.Count) 条连接，等待路由信息"
+    } elseif ($hostHintCount -or $processHintCount) {
+        "发现 $($hostHintCount + $processHintCount) 条归属线索，等待确认"
+    } elseif ($running.Count) {
+        '软件运行中 · 暂无已识别的 Clash 连接'
     } else {
-        '软件未打开 · 打开后自动守护'
+        '暂未识别到软件进程或连接'
     }
 
-    $vpnTone = if ($directConns -gt 0 -and $proxyConns -eq 0) { 'Warn' } elseif ($proxyConns -gt 0) { 'Ok' } else { 'Muted' }
-    $runText = if ($matchedPids.Count -gt 0) { "运行中 ($($matchedPids.Count))" } else { '未运行' }
-    $vpnText = if ($proxyConns -gt 0) { "走代理 ($proxyConns 条)" } elseif ($directConns -gt 0) { "仅直连 ($directConns 条) !" } else { '-' }
+    $vpnTone = if ($directConns -gt 0) { 'Warn' } elseif ($proxyConns -gt 0) { 'Ok' } else { 'Muted' }
+    $runText = if ($running.Count -gt 0) { "运行中 ($($running.Count))" } else { '未识别到进程' }
+    $vpnText = if ($proxyConns -gt 0) { "走代理 ($proxyConns 条)" } elseif ($directConns -gt 0) { "直连 ($directConns 条)" } else { '-' }
 
-    return [PSCustomObject]@{
-        AppId         = $App.Id
-        Name          = $App.Name
-        Enabled       = $App.Enabled
-        SampleExe     = $sampleExe
-        RunningCount  = $matchedPids.Count
-        RunStatus     = $runText
-        ProxyConns    = $proxyConns
-        DirectConns   = $directConns
-        VpnStatus     = $vpnText
-        HumanSubtitle = $humanSub
-        VpnTone       = $vpnTone
-        LiveDomains   = $hostArr
-        DomainPreview = if ($hostArr.Count -gt 0) { $hostArr[0] } else { $App.ProbeUrl }
-        ConnectionIds = @($connIds)
+    [PSCustomObject]@{
+        AppId                = $App.Id
+        Name                 = $App.Name
+        Enabled              = $App.Enabled
+        SampleExe            = [string]$sampleExe
+        RunningCount         = $running.Count
+        RunStatus            = $runText
+        ProxyConns           = $proxyConns
+        DirectConns          = $directConns
+        HostHintConns        = $hostHintCount
+        ProcessHintConns     = $processHintCount
+        ConnectionsAvailable = [bool]$Snapshot.ConnectionsAvailable
+        VpnStatus            = $vpnText
+        HumanSubtitle        = $humanSub
+        VpnTone              = $vpnTone
+        LiveDomains          = $hostArr
+        DomainPreview        = if ($hostArr.Count) { $hostArr[0] } else { $App.ProbeUrl }
+        ConnectionIds        = @($owned | Select-Object -ExpandProperty Id)
+        RouteEvidence        = $routes
+    }
+}
+
+function Get-AppRoutingReport($State, $Snapshot, $Apps) {
+    [PSCustomObject]@{
+        CheckedAt            = [DateTimeOffset]::UtcNow.ToString('o')
+        Mode                 = $State.Mode
+        Group                = $State.Group
+        Current              = $State.Current
+        ConnectionsAvailable = [bool]$Snapshot.ConnectionsAvailable
+        Apps                 = @(
+            foreach ($app in $Apps) {
+                $observed = Get-AppLiveRecognition $app $Snapshot $State
+                [PSCustomObject]@{
+                    AppId         = $observed.AppId
+                    Name          = $observed.Name
+                    Enabled       = $observed.Enabled
+                    RunningCount  = $observed.RunningCount
+                    HostHintConns    = $observed.HostHintConns
+                    ProcessHintConns = $observed.ProcessHintConns
+                    Connections   = @($observed.RouteEvidence | Select-Object Evidence, Route, Host, Rule, Chains, @{
+                        Name = 'RulePayload'
+                        Expression = { if ($_.Rule -notmatch '^Process-?Path') { $_.RulePayload } }
+                    })
+                }
+            }
+        )
     }
 }
 
@@ -680,6 +773,7 @@ function Get-RouteState([string]$RequestedGroup = '', $DelayMap = $null) {
         Group           = $activeGroupName
         Selectors       = $selectors
         Current         = $group.now
+        DirectNodes     = @($entries | Where-Object { $_.Value.type -in 'Direct', 'Compatible' } | Select-Object -ExpandProperty Name)
         Port            = $proxyPort
         TunEnabled      = $tunEnabled
         SysProxyEnabled = $sysProxy.Enabled
@@ -965,9 +1059,14 @@ function Set-Route($State, [string]$TargetNode, [bool]$CleanAll = $true, $Enable
         } else {
             if ($null -eq $EnabledApps) { $EnabledApps = @(Load-ManagedApps | Where-Object Enabled) }
             $snap = Get-LiveNetworkSnapshot $State
+            if (!$snap.ConnectionsAvailable) { throw 'Clash 连接记录不可用。' }
             $ids = @(
                 foreach ($app in $EnabledApps) {
-                    (Get-AppLiveRecognition $app $snap $State).ConnectionIds
+                    $observed = Get-AppLiveRecognition $app $snap $State
+                    $observed.RouteEvidence | Where-Object {
+                        $_.Evidence -in 'SocketOwner', 'ClashProcess' -and $State.Group -cin $_.Chains -and
+                            (!$didChange -or $TargetNode -cnotin $_.Chains)
+                    } | Select-Object -ExpandProperty Id
                 }
             ) | Select-Object -Unique
         }
@@ -1164,7 +1263,9 @@ if ($Mode -eq 'Status') {
     $state = Get-RouteState $Group
     $snap = Get-LiveNetworkSnapshot $state
     $apps = Load-ManagedApps -ReadOnly
-    $appStats = @(foreach ($a in $apps) { Get-AppLiveRecognition $a $snap $state })
+    $appStats = @(foreach ($a in $apps) {
+        Get-AppLiveRecognition $a $snap $state | Select-Object -Property * -ExcludeProperty RouteEvidence
+    })
     [PSCustomObject]@{
         Mode            = $state.Mode
         Group           = $state.Group
@@ -1174,7 +1275,18 @@ if ($Mode -eq 'Status') {
         TunEnabled      = $state.TunEnabled
         SysProxyEnabled = $state.SysProxyEnabled
         ManagedApps     = $appStats
+        ConnectionsAvailable = $snap.ConnectionsAvailable
     } | ConvertTo-Json -Depth 4
+    return
+}
+if ($Mode -eq 'Routes') {
+    $state = Get-RouteState $Group
+    $apps = @(Load-ManagedApps -ReadOnly)
+    if ($AppId) {
+        $apps = @($apps | Where-Object { $_.Id -ieq $AppId -or $_.Name -ieq $AppId })
+        if (!$apps.Count) { throw '没有找到指定的软件。' }
+    }
+    Get-AppRoutingReport $state (Get-LiveNetworkSnapshot $state) $apps | ConvertTo-Json -Depth 7
     return
 }
 if ($Mode -eq 'Speedtest') {
@@ -1942,7 +2054,7 @@ function Run-FullHealthCheck {
             Set-HeroVisual 'Warn' "网络能通但偏慢 ($($diag.MaxElapsedMs) ms)" "当前「$($script:routeState.Current)」响应较慢$locTxt，点「⚡ 一键自动修复」可换更快线路"
         }
         elseif ($stats.LeakCount -gt 0) {
-            Set-HeroVisual 'Warn' "线路畅通 · 有软件未走代理" "当前「$($script:routeState.Current)」正常$locTxt，但下方提示有连接未走代理（建议开 Clash TUN）"
+            Set-HeroVisual 'Warn' "线路畅通 · 有软件未走代理" "当前「$($script:routeState.Current)」正常$locTxt，但下方标出了走直连的连接，可检查 Clash 规则与策略组"
         }
         else {
             Set-HeroVisual 'Ok' "探测端点可达$locTxt" $diag.Advice

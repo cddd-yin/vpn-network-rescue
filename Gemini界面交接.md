@@ -30,6 +30,14 @@ powershell -NoProfile -File .\AI-Recover.ps1 -Mode Status
 
 Google Cloud Code Assist 的 400、403 只有在结构化错误中带明确地区信号时才归入 `RegionBlocked`。地区响应还可能涉及账号资格。 [Antigravity CLI 地区错误样例](https://github.com/google-antigravity/antigravity-cli/issues/219)
 
+## 应用实际路由
+
+`powershell -NoProfile -File .\AI-Recover.ps1 -Mode Routes -AppId codex` 返回一次连接快照。省略 `-AppId` 可读取已配置的软件。使用 `ConnectionsAvailable` 区分空快照与读取异常。
+
+- `Apps[].Connections[].Evidence` 记录归属依据。`SocketOwner` 来自环回 TCP 的完整源端点和接入端点，`ClashProcess` 来自 Mihomo 记录的进程。`HostHint` 代表域名线索，`ProcessHint` 代表有同名进程但缺少已登记的安装路径。
+- `Route` 支持 `SelectedGroup`、`OtherProxy`、`Direct` 和 `Unknown`。连接被识别为 `OtherProxy` 时，查看 `Chains` 可确定实际代理链。
+- `Host`、`Rule`、`RulePayload` 和 `Chains` 可用于连接详情。进程路径规则的 `RulePayload` 为空。读取结果取决于当时仍活跃的连接，软件空闲时允许列表为空。 [Mihomo 连接快照](https://github.com/MetaCubeX/mihomo/blob/Meta/hub/route/connections.go)
+
 ## 修复动作
 
 点击修复后读取 `QuickFix` 的 `Action`、`Selected`、`Diagnostic` 和 `Message`。诊断和读取状态可以作为打开页面时的默认操作。修复可能启用系统代理、短暂试选共享策略组、刷新 DNS 和清理连接，适合作为显式操作。
