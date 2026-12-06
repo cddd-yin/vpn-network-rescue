@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Window', 'Status', 'Routes', 'Diagnose', 'Plan', 'Speedtest', 'Switch', 'AutoSwitch', 'QuickFix', 'ListApps', 'ScanApps', 'ImportApp', 'RemoveApp', 'InstallShortcut', 'RenderPreview')]
+    [ValidateSet('Window', 'Status', 'Routes', 'Diagnose', 'Plan', 'Speedtest', 'Switch', 'AutoSwitch', 'QuickFix', 'CleanAppConns', 'ListApps', 'ScanApps', 'ImportApp', 'RemoveApp', 'InstallShortcut', 'RenderPreview')]
     [string]$Mode = 'Window',
     [string]$Group = '',
     [string]$Node = '',
@@ -995,7 +995,7 @@ function Get-ConnectionDiagnostic($State, $AppsToTest = $null, [string]$ExtraUrl
         }
         if (-not [string]::IsNullOrWhiteSpace($ExtraUrl)) {
             $u = $ExtraUrl.Trim()
-            if ($u -notmatch '^https?://') { $u = "https://$u" }
+            if ($u -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $u = "https://$u" }
             $results += Test-SingleEndpoint $client 'custom' "附加网址($u)" 'GET' $u ''
         }
         if ($IncludeTrace) {
@@ -1669,7 +1669,7 @@ function ConvertFrom-AppProfileEdit($BaseApp, [string]$Name, [string]$ProbeUrl, 
     $cleanName = if ([string]::IsNullOrWhiteSpace($Name)) { [string]$BaseApp.Name } else { $Name.Trim() }
     $cleanUrl = if ($null -eq $ProbeUrl) { '' } else { $ProbeUrl.Trim() }
     if ([string]::IsNullOrWhiteSpace($cleanUrl)) { throw '探测网址不能为空。' }
-    if ($cleanUrl -notmatch '^https?://') { $cleanUrl = "https://$cleanUrl" }
+    if ($cleanUrl -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $cleanUrl = "https://$cleanUrl" }
     $parsedUri = $null
     if (-not [Uri]::TryCreate($cleanUrl, [UriKind]::Absolute, [ref]$parsedUri) -or ($parsedUri.Scheme -notin 'http', 'https')) {
         throw '探测网址格式无效，请输入有效的 http/https 地址。'
@@ -1707,6 +1707,17 @@ function ConvertFrom-AppProfileEdit($BaseApp, [string]$Name, [string]$ProbeUrl, 
         ProbeUrl     = $cleanUrl
         ProbeBody    = $body
     }
+}
+
+function Normalize-QuickProbeUrl([string]$RawUrl) {
+    $u = if ($null -eq $RawUrl) { '' } else { $RawUrl.Trim() }
+    if ([string]::IsNullOrWhiteSpace($u)) { throw '请输入要探测的网址（如 api.anthropic.com）。' }
+    if ($u -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $u = "https://$u" }
+    $parsed = $null
+    if (-not [Uri]::TryCreate($u, [UriKind]::Absolute, [ref]$parsed) -or ($parsed.Scheme -notin 'http', 'https') -or [string]::IsNullOrWhiteSpace($parsed.DnsSafeHost)) {
+        throw '网址格式无效，请输入有效的域名或 http/https 链接。'
+    }
+    return $parsed.AbsoluteUri
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -1811,6 +1822,23 @@ if ($Mode -eq 'QuickFix') {
     $cleanAll = if ($PSBoundParameters.ContainsKey('CleanAllGroupConns')) { [bool]$CleanAllGroupConns } else { $true }
     $enabledApps = @(Load-ManagedApps | Where-Object { $_.Enabled })
     Invoke-SmartQuickFix $Group $enabledApps $cleanAll | ConvertTo-Json -Depth 4
+    return
+}
+if ($Mode -eq 'CleanAppConns') {
+    $state = Get-RouteState $Group
+    $apps = @(Load-ManagedApps -ReadOnly | Where-Object { $_.Enabled })
+    if ($AppId) {
+        $apps = @($apps | Where-Object { $_.Id -ieq $AppId -or $_.Name -ieq $AppId })
+        if (!$apps.Count) { throw "未找到指定守护软件：$AppId" }
+    }
+    $msg = Set-Route $state $state.Current $false $apps
+    [PSCustomObject]@{
+        Group    = $state.Group
+        Current  = $state.Current
+        Scope    = 'OwnedAppsInGroup'
+        AppCount = $apps.Count
+        Message  = $msg
+    } | ConvertTo-Json -Depth 3
     return
 }
 
@@ -2553,23 +2581,44 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                         <Grid Margin="0,0,0,8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="136"/>
+                                <ColumnDefinition Width="106"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="策略组:" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <ComboBox x:Name="GroupCombo" Grid.Column="1" Style="{StaticResource DarkCombo}" Height="28" Margin="0,0,8,0"/>
-                            <Button x:Name="ModeBtn" Grid.Column="2" Content="切为全局" Style="{StaticResource BtnPill}" Padding="10,4" Margin="0,0,10,0"/>
-                            <CheckBox x:Name="CleanAllCheck" Grid.Column="3" Content="清全组连接" Style="{StaticResource FilterChipCheck}" IsChecked="True" VerticalAlignment="Center" HorizontalAlignment="Left"
-                                      ToolTip="开启：清理整个策略组旧连接；关闭：仅清理已确认归属的守护软件连接"/>
-                            <CheckBox x:Name="WatchdogCheck" Grid.Column="3" Content="60s 巡检" Style="{StaticResource FilterChipCheck}" IsChecked="False" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,8,0"
-                                      ToolTip="开启后每 60 秒自动静默体检一次，仅在异常时提醒"/>
-                            <Button x:Name="DnsBtn" Grid.Column="4" Content="清 DNS" Style="{StaticResource BtnPill}" Padding="9,4" Margin="0,0,6,0"/>
-                            <Button x:Name="CopyBtn" Grid.Column="5" Content="复制报告" Style="{StaticResource BtnPill}" Padding="9,4" ToolTip="快捷键 Ctrl+Shift+C（自动脱敏 IP）"/>
+                            <TextBlock Text="策略组" FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                            <ComboBox x:Name="GroupCombo" Grid.Column="1" Style="{StaticResource DarkCombo}" Height="28" Margin="0,0,6,0"/>
+                            <Button x:Name="ModeBtn" Grid.Column="2" Content="切为全局" Style="{StaticResource BtnPill}" Padding="8,4" FontSize="11.5" Margin="0,0,6,0"/>
+                            <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                                <CheckBox x:Name="CleanAllCheck" Content="清全组" Style="{StaticResource FilterChipCheck}" IsChecked="True" VerticalAlignment="Center" Margin="0,0,5,0"
+                                          ToolTip="开启：清理整个策略组旧连接；关闭：仅清理已确认归属的守护软件连接"/>
+                                <CheckBox x:Name="WatchdogCheck" Content="60s 巡检" Style="{StaticResource FilterChipCheck}" IsChecked="False" VerticalAlignment="Center"
+                                          ToolTip="开启后每 60 秒自动静默体检一次，仅在异常时提醒"/>
+                            </StackPanel>
+                            <Button x:Name="DnsBtn" Grid.Column="4" Content="清 DNS" Style="{StaticResource BtnPill}" Padding="8,4" FontSize="11.5" Margin="0,0,5,0"/>
+                            <Button x:Name="CopyBtn" Grid.Column="5" Content="复制报告" Style="{StaticResource BtnPill}" Padding="8,4" FontSize="11.5" ToolTip="快捷键 Ctrl+Shift+C（自动脱敏 IP）"/>
                         </Grid>
-                        <Border Background="#06090F" BorderBrush="#182233" BorderThickness="1" CornerRadius="7" Padding="9,7" Height="106">
+                        <!-- Inline Read-Only Single URL Probe Bar -->
+                        <Grid Margin="0,0,0,7">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Border Background="#070A10" BorderBrush="#1C273A" BorderThickness="1" CornerRadius="6" Padding="8,3" Margin="0,0,6,0">
+                                <Grid>
+                                    <TextBlock x:Name="QuickUrlHint" Text="单址探针：输入任意网址（如 api.anthropic.com / github.com）按回车直测" FontSize="11" Foreground="#475569" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                                    <TextBox x:Name="QuickUrlBox" Background="Transparent" BorderThickness="0" Foreground="#E2E8F0" CaretBrush="#38BDF8" FontSize="11.5" FontFamily="Consolas, Microsoft YaHei UI" VerticalAlignment="Center"/>
+                                </Grid>
+                            </Border>
+                            <Border x:Name="QuickUrlBadge" Grid.Column="1" Visibility="Collapsed" Background="#141D2B" BorderBrush="#243247" BorderThickness="1" CornerRadius="6" Padding="7,2" Margin="0,0,6,0" VerticalAlignment="Center">
+                                <TextBlock x:Name="QuickUrlBadgeText" Text="" FontSize="11" Foreground="#CBD5E1" FontFamily="Consolas, Microsoft YaHei UI"/>
+                            </Border>
+                            <Button x:Name="QuickUrlBtn" Grid.Column="2" Content="单址探针" Style="{StaticResource BtnPill}" Padding="9,3" FontSize="11.5"
+                                    ToolTip="经当前 Clash 端口发起一次只读 GET 探测，验证任意网站/API 是否可达"/>
+                        </Grid>
+                        <Border Background="#06090F" BorderBrush="#182233" BorderThickness="1" CornerRadius="7" Padding="9,7" Height="96">
                             <ScrollViewer VerticalScrollBarVisibility="Auto">
                                 <TextBox x:Name="LogConsole" Background="Transparent" BorderThickness="0" Foreground="#94A3B8"
                                          FontFamily="Consolas, Microsoft YaHei UI" FontSize="11.5" IsReadOnly="True" TextWrapping="Wrap"/>
@@ -2649,6 +2698,11 @@ $cleanAllCheck     = $window.FindName('CleanAllCheck')
 $watchdogCheck     = $window.FindName('WatchdogCheck')
 $dnsBtn            = $window.FindName('DnsBtn')
 $copyBtn           = $window.FindName('CopyBtn')
+$quickUrlBox       = $window.FindName('QuickUrlBox')
+$quickUrlHint      = $window.FindName('QuickUrlHint')
+$quickUrlBadge     = $window.FindName('QuickUrlBadge')
+$quickUrlBadgeText = $window.FindName('QuickUrlBadgeText')
+$quickUrlBtn       = $window.FindName('QuickUrlBtn')
 $logConsole        = $window.FindName('LogConsole')
 
 $conv = [Windows.Media.BrushConverter]::new()
@@ -2817,7 +2871,7 @@ function Apply-PlanPresentation($Plan) {
 
 function Set-Busy([bool]$Busy) {
     $window.Cursor = if ($Busy) { [Windows.Input.Cursors]::Wait } else { [Windows.Input.Cursors]::Arrow }
-    foreach ($c in @($quickFixBtn, $planLinkBtn, $nodesCombo, $speedBtn, $reconnectBtn, $scanBtn, $importBtn, $checkBtn, $groupCombo, $modeBtn, $dnsBtn, $closeAppConnsBtn, $refreshRoutesBtn, $refreshPlanBtn, $executePlanBtn)) {
+    foreach ($c in @($quickFixBtn, $planLinkBtn, $nodesCombo, $speedBtn, $reconnectBtn, $scanBtn, $importBtn, $checkBtn, $groupCombo, $modeBtn, $dnsBtn, $quickUrlBtn, $closeAppConnsBtn, $refreshRoutesBtn, $refreshPlanBtn, $executePlanBtn)) {
         $c.IsEnabled = -not $Busy
     }
     Invoke-UiPump
@@ -3565,6 +3619,51 @@ $copyBtn.Add_Click({
     [Windows.Clipboard]::SetText($report)
     Set-HeroVisual 'Info' '脱敏诊断报告已复制' '可直接粘贴发送以供排查（已自动脱敏 IP 与路径）'
 })
+
+function Invoke-QuickUrlProbe {
+    if ($null -eq $script:routeState) { Run-FullHealthCheck; if ($null -eq $script:routeState) { return } }
+    $targetUrl = $null
+    try { $targetUrl = Normalize-QuickProbeUrl $quickUrlBox.Text }
+    catch {
+        $tb = Get-ToneBrushes 'Coral'
+        $quickUrlBadge.Background = $tb.Bg; $quickUrlBadge.BorderBrush = $tb.Bd
+        $quickUrlBadgeText.Foreground = $tb.Fg; $quickUrlBadgeText.Text = '网址无效'
+        $quickUrlBadge.Visibility = [Windows.Visibility]::Visible
+        $logConsole.Text = "[单址探针] $($_.Exception.Message)"
+        return
+    }
+    Set-Busy $true
+    try {
+        $d = Get-ConnectionDiagnostic $script:routeState @() $targetUrl
+        $r = $d.Results | Select-Object -First 1
+        $pill = Get-ProbePillPresentation $r
+        $tb = Get-ToneBrushes $pill.Tone
+        $quickUrlBadge.Background = $tb.Bg; $quickUrlBadge.BorderBrush = $tb.Bd
+        $quickUrlBadgeText.Foreground = $tb.Fg; $quickUrlBadgeText.Text = $pill.Text
+        $quickUrlBadge.Visibility = [Windows.Visibility]::Visible
+        $logConsole.Text = "[单址探针 · $($script:routeState.Current)] $targetUrl`r`n$($d.Message)"
+    }
+    catch {
+        $tb = Get-ToneBrushes 'Coral'
+        $quickUrlBadge.Background = $tb.Bg; $quickUrlBadge.BorderBrush = $tb.Bd
+        $quickUrlBadgeText.Foreground = $tb.Fg; $quickUrlBadgeText.Text = '探测异常'
+        $quickUrlBadge.Visibility = [Windows.Visibility]::Visible
+        $logConsole.Text = "[单址探针失败] $($_.Exception.Message)"
+    }
+    finally { Set-Busy $false }
+}
+
+$quickUrlBox.Add_TextChanged({
+    $quickUrlHint.Visibility = if ([string]::IsNullOrEmpty($quickUrlBox.Text)) { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed }
+})
+$quickUrlBox.Add_KeyDown({
+    param($s, $e)
+    if ($e.Key -eq [Windows.Input.Key]::Return -and $quickUrlBtn.IsEnabled) {
+        $e.Handled = $true
+        Invoke-QuickUrlProbe
+    }
+})
+$quickUrlBtn.Add_Click({ Invoke-QuickUrlProbe })
 
 if ($Mode -eq 'RenderPreview') {
     Run-FullHealthCheck

@@ -239,5 +239,15 @@ Run-Test 'ConvertFrom-AppProfileEdit normalizes URL, strips .exe, and rejects in
     Assert-True $threw 'Invalid regex must throw descriptive error'
 }
 
+Run-Test 'Normalize-QuickProbeUrl prepends https and rejects blank or non-http schemes' {
+    Assert-Equal (Normalize-QuickProbeUrl 'api.anthropic.com/v1/models') 'https://api.anthropic.com/v1/models' 'Should auto-prepend https'
+    Assert-Equal (Normalize-QuickProbeUrl ' http://example.com/test ') 'http://example.com/test' 'Should preserve http and trim'
+    foreach ($bad in @('', '   ', 'ftp://example.com/a', 'not a url ::')) {
+        $failed = $false
+        try { [void](Normalize-QuickProbeUrl $bad) } catch { $failed = $true }
+        Assert-True $failed "Should reject invalid URL '$bad'"
+    }
+}
+
 Write-Host "$script:passed passed, $script:failed failed."
 if ($script:failed -gt 0) { exit 1 }
