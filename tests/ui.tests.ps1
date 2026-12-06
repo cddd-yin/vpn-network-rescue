@@ -205,5 +205,39 @@ Run-Test 'Toggle-FavoriteNode persists and removes node cleanly in temp file' {
     }
 }
 
+Run-Test 'Filtered route nodes Fastest sort mode orders by pure latency after favorites' {
+    $items = @(
+        [PSCustomObject]@{ Name = 'SG-Pref'; Label = 'SG-Pref'; Rank = 0; DelayMs = 260; SortDelay = 260; ReconnectOnly = $false }
+        [PSCustomObject]@{ Name = 'JP-Fast'; Label = 'JP-Fast'; Rank = 2; DelayMs = 95;  SortDelay = 95;  ReconnectOnly = $false }
+        [PSCustomObject]@{ Name = 'US-Fav';  Label = 'US-Fav';  Rank = 2; DelayMs = 310; SortDelay = 310; ReconnectOnly = $false }
+    )
+    $rec = Get-FilteredRouteNodes $items @('US-Fav') '' -SortMode Recommended
+    Assert-Equal $rec[0].Name 'US-Fav' 'Favorite always first in Recommended'
+    Assert-Equal $rec[1].Name 'SG-Pref' 'Preferred node second in Recommended'
+
+    $fast = Get-FilteredRouteNodes $items @('US-Fav') '' -SortMode Fastest
+    Assert-Equal $fast[0].Name 'US-Fav' 'Favorite still first in Fastest'
+    Assert-Equal $fast[1].Name 'JP-Fast' 'Fastest non-favorite must outrank slower preferred node'
+}
+
+Run-Test 'ConvertFrom-AppProfileEdit normalizes URL, strips .exe, and rejects invalid regex' {
+    $base = [PSCustomObject]@{
+        Id = 'codex'; Name = 'Codex'; Enabled = $true
+        ProcessNames = @('codex'); PathPrefixes = @('%ProgramFiles%\OpenAI\')
+        HostRegex = 'openai\.com$'; ProbeMethod = 'GET'; ProbeUrl = 'https://chatgpt.com'; ProbeBody = ''
+    }
+    $ok = ConvertFrom-AppProfileEdit $base 'Codex Pro' 'api.openai.com/v1/models' 'head' 'Codex.exe, ChatGPT, codex' '(?:^|\.)openai\.com$'
+    Assert-Equal $ok.Name 'Codex Pro' 'Name trimmed'
+    Assert-Equal $ok.ProbeUrl 'https://api.openai.com/v1/models' 'HTTPS scheme auto-prepended'
+    Assert-Equal $ok.ProbeMethod 'HEAD' 'Method normalized uppercase'
+    Assert-Equal $ok.ProcessNames.Count 2 'Duplicate process names case-insensitively deduped and .exe stripped'
+    Assert-Equal $ok.ProcessNames[0] 'Codex' 'First process name stripped .exe'
+
+    $threw = $false
+    try { [void](ConvertFrom-AppProfileEdit $base 'Codex' 'https://openai.com' 'GET' 'codex' '[unclosed') }
+    catch { $threw = $true }
+    Assert-True $threw 'Invalid regex must throw descriptive error'
+}
+
 Write-Host "$script:passed passed, $script:failed failed."
 if ($script:failed -gt 0) { exit 1 }

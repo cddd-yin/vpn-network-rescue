@@ -1631,7 +1631,7 @@ function Get-LatencyBadgePresentation($DelayMs) {
     return [PSCustomObject]@{ Tone = 'Coral'; Text = "$val ms" }
 }
 
-function Get-FilteredRouteNodes($Items, [string[]]$Favorites = @(), [string]$FilterText = '', [switch]$OnlyFavorites, [switch]$OnlyAlive) {
+function Get-FilteredRouteNodes($Items, [string[]]$Favorites = @(), [string]$FilterText = '', [switch]$OnlyFavorites, [switch]$OnlyAlive, [ValidateSet('Recommended', 'Fastest')][string]$SortMode = 'Recommended') {
     $kw = if ($FilterText) { $FilterText.Trim() } else { '' }
     $favSet = @($Favorites)
     $enriched = @(
@@ -1659,7 +1659,54 @@ function Get-FilteredRouteNodes($Items, [string[]]$Favorites = @(), [string]$Fil
             $obj
         }
     )
+    if ($SortMode -eq 'Fastest') {
+        return ,@($enriched | Sort-Object FavOrder, SortDelay, Rank, Name)
+    }
     return ,@($enriched | Sort-Object FavOrder, Rank, SortDelay, Name)
+}
+
+function ConvertFrom-AppProfileEdit($BaseApp, [string]$Name, [string]$ProbeUrl, [string]$ProbeMethod, [string]$ProcessNamesCsv, [string]$HostRegex) {
+    $cleanName = if ([string]::IsNullOrWhiteSpace($Name)) { [string]$BaseApp.Name } else { $Name.Trim() }
+    $cleanUrl = if ($null -eq $ProbeUrl) { '' } else { $ProbeUrl.Trim() }
+    if ([string]::IsNullOrWhiteSpace($cleanUrl)) { throw '探测网址不能为空。' }
+    if ($cleanUrl -notmatch '^https?://') { $cleanUrl = "https://$cleanUrl" }
+    $parsedUri = $null
+    if (-not [Uri]::TryCreate($cleanUrl, [UriKind]::Absolute, [ref]$parsedUri) -or ($parsedUri.Scheme -notin 'http', 'https')) {
+        throw '探测网址格式无效，请输入有效的 http/https 地址。'
+    }
+
+    $cleanMethod = if ([string]::IsNullOrWhiteSpace($ProbeMethod)) { 'GET' } else { $ProbeMethod.Trim().ToUpperInvariant() }
+    if ($cleanMethod -notin 'GET', 'HEAD', 'POST') { throw "不支持的探测方法：$cleanMethod（仅支持 GET / HEAD / POST）。" }
+
+    $cleanRegex = if ($null -eq $HostRegex) { '' } else { $HostRegex.Trim() }
+    if ($cleanRegex) {
+        try { [void][regex]::new($cleanRegex) }
+        catch { throw "域名正则语法无效：$($_.Exception.Message)" }
+    }
+
+    $procs = [Collections.Generic.List[string]]::new()
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($part in (($ProcessNamesCsv -split '[,;，；\r\n]+') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        $p = $part.Trim() -replace '\.exe$', ''
+        if ($p -and $seen.Add($p)) { [void]$procs.Add($p) }
+    }
+    $finalProcs = if ($procs.Count -gt 0) { [string[]]$procs.ToArray() } else { [string[]]@($BaseApp.ProcessNames) }
+
+    $body = if ($cleanMethod -eq 'POST') {
+        if (-not [string]::IsNullOrWhiteSpace([string]$BaseApp.ProbeBody)) { [string]$BaseApp.ProbeBody } else { '{}' }
+    } else { '' }
+
+    return [PSCustomObject]@{
+        Id           = [string]$BaseApp.Id
+        Name         = $cleanName
+        Enabled      = [bool]$BaseApp.Enabled
+        ProcessNames = $finalProcs
+        PathPrefixes = @($BaseApp.PathPrefixes)
+        HostRegex    = $cleanRegex
+        ProbeMethod  = $cleanMethod
+        ProbeUrl     = $cleanUrl
+        ProbeBody    = $body
+    }
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -2278,16 +2325,19 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <Border Background="#0A0F18" BorderBrush="#1C273A" BorderThickness="1" CornerRadius="6" Padding="8,2" Margin="0,0,6,0">
                             <Grid>
-                                <TextBlock x:Name="NodeFilterHint" Text="快筛节点（如 日本 / 新加坡 / BGP / 专线）" FontSize="11" Foreground="#475569" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                                <TextBlock x:Name="NodeFilterHint" Text="快筛节点（日本 / 新加坡 / BGP）" FontSize="11" Foreground="#475569" VerticalAlignment="Center" IsHitTestVisible="False"/>
                                 <TextBox x:Name="NodeFilterBox" Background="Transparent" BorderThickness="0" Foreground="#E2E8F0" CaretBrush="#38BDF8" FontSize="11.5" VerticalAlignment="Center"/>
                             </Grid>
                         </Border>
-                        <CheckBox x:Name="FilterFavCheck" Grid.Column="1" Content="★ 仅收藏" Style="{StaticResource FilterChipCheck}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                        <CheckBox x:Name="FilterAliveCheck" Grid.Column="2" Content="● 仅可用" Style="{StaticResource FilterChipCheck}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                        <TextBlock x:Name="NodeCountLabel" Grid.Column="3" Text="" FontSize="11" Foreground="#64748B" FontFamily="Consolas, Microsoft YaHei UI" VerticalAlignment="Center"/>
+                        <CheckBox x:Name="FilterFavCheck" Grid.Column="1" Content="★ 仅收藏" Style="{StaticResource FilterChipCheck}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                        <CheckBox x:Name="FilterAliveCheck" Grid.Column="2" Content="● 仅可用" Style="{StaticResource FilterChipCheck}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                        <CheckBox x:Name="SortFastCheck" Grid.Column="3" Content="⚡ 延迟升序" Style="{StaticResource FilterChipCheck}" VerticalAlignment="Center" Margin="0,0,7,0"
+                                  ToolTip="开启：收藏置顶后纯按延迟由快到慢排序；关闭：优先保留推荐/备用节点位"/>
+                        <TextBlock x:Name="NodeCountLabel" Grid.Column="4" Text="" FontSize="11" Foreground="#64748B" FontFamily="Consolas, Microsoft YaHei UI" VerticalAlignment="Center"/>
                     </Grid>
                 </StackPanel>
             </Border>
@@ -2416,9 +2466,12 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock x:Name="RoutesStatusText" Text="等待读取 Clash 活跃连接快照..." FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center"/>
-                            <Button x:Name="RefreshRoutesBtn" Grid.Column="1" Content="刷新连接快照" Style="{StaticResource BtnPill}" Padding="9,3" FontSize="11.5"/>
+                            <TextBlock x:Name="RoutesStatusText" Text="等待读取 Clash 活跃连接快照..." FontSize="11.5" Foreground="#94A3B8" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                            <Button x:Name="CloseAppConnsBtn" Grid.Column="1" Content="仅清守护旧连接" Style="{StaticResource BtnPill}" Padding="9,3" FontSize="11.5" Margin="0,0,6,0"
+                                    ToolTip="不换节点，仅关闭已确认归属守护软件的旧连接（不打断浏览器等其他软件）"/>
+                            <Button x:Name="RefreshRoutesBtn" Grid.Column="2" Content="刷新连接快照" Style="{StaticResource BtnPill}" Padding="9,3" FontSize="11.5"/>
                         </Grid>
                         <Border Background="#070A10" BorderBrush="#182233" BorderThickness="1" CornerRadius="8" Padding="8,6">
                             <Grid>
@@ -2560,6 +2613,7 @@ $nodeFilterBox     = $window.FindName('NodeFilterBox')
 $nodeFilterHint    = $window.FindName('NodeFilterHint')
 $filterFavCheck    = $window.FindName('FilterFavCheck')
 $filterAliveCheck  = $window.FindName('FilterAliveCheck')
+$sortFastCheck     = $window.FindName('SortFastCheck')
 $nodeCountLabel    = $window.FindName('NodeCountLabel')
 $speedBtn          = $window.FindName('SpeedBtn')
 $reconnectBtn      = $window.FindName('ReconnectBtn')
@@ -2578,6 +2632,7 @@ $panelRoutes       = $window.FindName('PanelRoutes')
 $panelPlan         = $window.FindName('PanelPlan')
 $panelTools        = $window.FindName('PanelTools')
 $routesStatusText  = $window.FindName('RoutesStatusText')
+$closeAppConnsBtn  = $window.FindName('CloseAppConnsBtn')
 $refreshRoutesBtn  = $window.FindName('RefreshRoutesBtn')
 $routesEmptyText   = $window.FindName('RoutesEmptyText')
 $routesListControl = $window.FindName('RoutesListControl')
@@ -2762,7 +2817,7 @@ function Apply-PlanPresentation($Plan) {
 
 function Set-Busy([bool]$Busy) {
     $window.Cursor = if ($Busy) { [Windows.Input.Cursors]::Wait } else { [Windows.Input.Cursors]::Arrow }
-    foreach ($c in @($quickFixBtn, $planLinkBtn, $nodesCombo, $speedBtn, $reconnectBtn, $scanBtn, $importBtn, $checkBtn, $groupCombo, $modeBtn, $dnsBtn, $refreshRoutesBtn, $refreshPlanBtn, $executePlanBtn)) {
+    foreach ($c in @($quickFixBtn, $planLinkBtn, $nodesCombo, $speedBtn, $reconnectBtn, $scanBtn, $importBtn, $checkBtn, $groupCombo, $modeBtn, $dnsBtn, $closeAppConnsBtn, $refreshRoutesBtn, $refreshPlanBtn, $executePlanBtn)) {
         $c.IsEnabled = -not $Busy
     }
     Invoke-UiPump
@@ -2884,8 +2939,9 @@ function Refresh-NodeComboView {
     $wasUpdating = $script:updatingUi
     $script:updatingUi = $true
     try {
+        $sortMode = if ([bool]$sortFastCheck.IsChecked) { 'Fastest' } else { 'Recommended' }
         $filtered = Get-FilteredRouteNodes $script:routeState.Items $script:favoriteNodes $nodeFilterBox.Text `
-            -OnlyFavorites:([bool]$filterFavCheck.IsChecked) -OnlyAlive:([bool]$filterAliveCheck.IsChecked)
+            -OnlyFavorites:([bool]$filterFavCheck.IsChecked) -OnlyAlive:([bool]$filterAliveCheck.IsChecked) -SortMode $sortMode
         $viewItems = [Collections.ObjectModel.ObservableCollection[object]]::new()
         $selectedObj = $null
         foreach ($n in $filtered) {
@@ -3015,40 +3071,148 @@ function Run-ReadOnlyPlanPreview {
     }
 }
 
-function Show-DarkInputDialog([string]$Title, [string]$Prompt, [string]$DefaultValue) {
+function Show-AppProfileDialog($App) {
     [xml]$dlgXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Width="440" Height="185" WindowStartupLocation="CenterOwner"
+        Width="492" SizeToContent="Height" WindowStartupLocation="CenterOwner"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent" FontFamily="Microsoft YaHei UI">
-    <Border Margin="10" CornerRadius="14" Background="#111824" BorderBrush="#2C3D57" BorderThickness="1" Padding="18,16">
-        <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="16" Opacity="0.6"/></Border.Effect>
-        <Grid>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="*"/>
-            </Grid.RowDefinitions>
-            <TextBlock x:Name="PromptLabel" Foreground="#E2E8F0" FontSize="13" Margin="0,0,0,10" TextWrapping="Wrap"/>
-            <TextBox x:Name="InputBox" Grid.Row="1" Background="#070A10" Foreground="#F8FAFC" CaretBrush="#38BDF8"
-                     BorderBrush="#2C3D57" BorderThickness="1" Padding="9,6" FontSize="12.5" FontFamily="Consolas, Microsoft YaHei UI"/>
-            <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom">
-                <Button x:Name="OkBtn" Content="保存" Width="82" Height="30" Margin="0,0,8,0" IsDefault="True"
+    <Border Margin="10" CornerRadius="14" Background="#101722" BorderBrush="#2A3B56" BorderThickness="1" Padding="18,16">
+        <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="18" Opacity="0.65"/></Border.Effect>
+        <StackPanel>
+            <Grid x:Name="DlgTitleBar" Background="Transparent" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="守护软件探测与归属规则" FontSize="14.5" FontWeight="Bold" Foreground="#F8FAFC"/>
+                    <TextBlock Text="修改探测端点、HTTP 方法、进程名或域名正则，保存后立即重新体检" FontSize="11.5" Foreground="#64748B" Margin="0,2,0,0"/>
+                </StackPanel>
+            </Grid>
+
+            <TextBlock Text="显示名称" FontSize="11.5" Foreground="#94A3B8" Margin="0,0,0,4"/>
+            <TextBox x:Name="NameBox" Background="#070A10" Foreground="#F8FAFC" CaretBrush="#38BDF8"
+                     BorderBrush="#243247" BorderThickness="1" Padding="9,6" FontSize="12.5" Margin="0,0,0,10"/>
+
+            <Grid Margin="0,0,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="126"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,8,0">
+                    <TextBlock Text="匿名探测网址 (ProbeUrl)" FontSize="11.5" Foreground="#94A3B8" Margin="0,0,0,4"/>
+                    <TextBox x:Name="UrlBox" Background="#070A10" Foreground="#F8FAFC" CaretBrush="#38BDF8"
+                             BorderBrush="#243247" BorderThickness="1" Padding="9,6" FontSize="12" FontFamily="Consolas, Microsoft YaHei UI"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1">
+                    <TextBlock Text="请求方法" FontSize="11.5" Foreground="#94A3B8" Margin="0,0,0,4"/>
+                    <Border Background="#070A10" BorderBrush="#243247" BorderThickness="1" CornerRadius="6" Padding="2" Height="31">
+                        <UniformGrid Columns="3">
+                            <RadioButton x:Name="MethodGet" Content="GET" GroupName="ProbeMethod" Foreground="#E2E8F0" FontSize="11" FontFamily="Consolas" Cursor="Hand">
+                                <RadioButton.Template>
+                                    <ControlTemplate TargetType="RadioButton">
+                                        <Border x:Name="bd" CornerRadius="4" Background="Transparent">
+                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsChecked" Value="True">
+                                                <Setter TargetName="bd" Property="Background" Value="#0E253A"/>
+                                                <Setter Property="Foreground" Value="#7DD3FC"/>
+                                                <Setter Property="FontWeight" Value="SemiBold"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </RadioButton.Template>
+                            </RadioButton>
+                            <RadioButton x:Name="MethodHead" Content="HEAD" GroupName="ProbeMethod" Foreground="#E2E8F0" FontSize="11" FontFamily="Consolas" Cursor="Hand">
+                                <RadioButton.Template>
+                                    <ControlTemplate TargetType="RadioButton">
+                                        <Border x:Name="bd" CornerRadius="4" Background="Transparent">
+                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsChecked" Value="True">
+                                                <Setter TargetName="bd" Property="Background" Value="#0E253A"/>
+                                                <Setter Property="Foreground" Value="#7DD3FC"/>
+                                                <Setter Property="FontWeight" Value="SemiBold"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </RadioButton.Template>
+                            </RadioButton>
+                            <RadioButton x:Name="MethodPost" Content="POST" GroupName="ProbeMethod" Foreground="#E2E8F0" FontSize="11" FontFamily="Consolas" Cursor="Hand">
+                                <RadioButton.Template>
+                                    <ControlTemplate TargetType="RadioButton">
+                                        <Border x:Name="bd" CornerRadius="4" Background="Transparent">
+                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsChecked" Value="True">
+                                                <Setter TargetName="bd" Property="Background" Value="#0E253A"/>
+                                                <Setter Property="Foreground" Value="#7DD3FC"/>
+                                                <Setter Property="FontWeight" Value="SemiBold"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </RadioButton.Template>
+                            </RadioButton>
+                        </UniformGrid>
+                    </Border>
+                </StackPanel>
+            </Grid>
+
+            <TextBlock Text="匹配进程名（逗号分隔，可省 .exe）" FontSize="11.5" Foreground="#94A3B8" Margin="0,0,0,4"/>
+            <TextBox x:Name="ProcBox" Background="#070A10" Foreground="#F8FAFC" CaretBrush="#38BDF8"
+                     BorderBrush="#243247" BorderThickness="1" Padding="9,6" FontSize="12" FontFamily="Consolas, Microsoft YaHei UI" Margin="0,0,0,10"/>
+
+            <TextBlock Text="域名匹配正则 HostRegex（选填，用于识别主机线索）" FontSize="11.5" Foreground="#94A3B8" Margin="0,0,0,4"/>
+            <TextBox x:Name="RegexBox" Background="#070A10" Foreground="#F8FAFC" CaretBrush="#38BDF8"
+                     BorderBrush="#243247" BorderThickness="1" Padding="9,6" FontSize="11.5" FontFamily="Consolas, Microsoft YaHei UI" Margin="0,0,0,8"/>
+
+            <TextBlock x:Name="ErrLabel" Text="" FontSize="11.5" Foreground="#FB7185" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,0,0,8"/>
+
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
+                <Button x:Name="SaveBtn" Content="保存并体检" Padding="14,6" Margin="0,0,8,0" IsDefault="True"
                         Background="#0284C7" Foreground="#FFFFFF" FontWeight="SemiBold" BorderThickness="0" Cursor="Hand"/>
-                <Button Content="取消" Width="72" Height="30" IsCancel="True"
+                <Button Content="取消" Width="74" Padding="10,6" IsCancel="True"
                         Background="#1A2434" Foreground="#CBD5E1" BorderThickness="0" Cursor="Hand"/>
             </StackPanel>
-        </Grid>
+        </StackPanel>
     </Border>
 </Window>
 '@
     $d = [Windows.Markup.XamlReader]::Load([System.Xml.XmlNodeReader]::new($dlgXaml))
     $d.Owner = $window
-    $d.FindName('PromptLabel').Text = $Prompt
-    $ib = $d.FindName('InputBox')
-    $ib.Text = $DefaultValue
-    $d.FindName('OkBtn').Add_Click({ $d.DialogResult = $true })
-    if ($d.ShowDialog() -eq $true) { return $ib.Text }
+    $d.FindName('DlgTitleBar').Add_MouseLeftButtonDown({ $d.DragMove() })
+    $nameBox    = $d.FindName('NameBox')
+    $urlBox     = $d.FindName('UrlBox')
+    $methodGet  = $d.FindName('MethodGet')
+    $methodHead = $d.FindName('MethodHead')
+    $methodPost = $d.FindName('MethodPost')
+    $procBox    = $d.FindName('ProcBox')
+    $regexBox   = $d.FindName('RegexBox')
+    $errLabel   = $d.FindName('ErrLabel')
+
+    $nameBox.Text = [string]$App.Name
+    $urlBox.Text  = [string]$App.ProbeUrl
+    $procBox.Text = (@($App.ProcessNames) -join ', ')
+    $regexBox.Text = [string]$App.HostRegex
+    switch (([string]$App.ProbeMethod).ToUpperInvariant()) {
+        'HEAD' { $methodHead.IsChecked = $true }
+        'POST' { $methodPost.IsChecked = $true }
+        default { $methodGet.IsChecked = $true }
+    }
+
+    $resultObj = [ref]$null
+    $d.FindName('SaveBtn').Add_Click({
+        try {
+            $selMethod = if ($methodHead.IsChecked) { 'HEAD' } elseif ($methodPost.IsChecked) { 'POST' } else { 'GET' }
+            $resultObj.Value = ConvertFrom-AppProfileEdit $App $nameBox.Text $urlBox.Text $selMethod $procBox.Text $regexBox.Text
+            $d.DialogResult = $true
+        }
+        catch {
+            $errLabel.Text = $_.Exception.Message
+            $errLabel.Visibility = [Windows.Visibility]::Visible
+        }
+    })
+    if ($d.ShowDialog() -eq $true) { return $resultObj.Value }
     return $null
 }
 
@@ -3105,12 +3269,9 @@ $appCardsControl.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent
             $id = $tagStr.Substring(7)
             $targetApp = $script:managedApps | Where-Object { $_.Id -ceq $id } | Select-Object -First 1
             if ($targetApp) {
-                $ans = Show-DarkInputDialog '自定义检测网址' "设置「$($targetApp.Name)」用于检测网络连通的网址：" $targetApp.ProbeUrl
-                if (-not [string]::IsNullOrWhiteSpace($ans)) {
-                    $u = $ans.Trim()
-                    if ($u -notmatch '^https?://') { $u = "https://$u" }
-                    $targetApp.ProbeUrl = $u
-                    if ($targetApp.Id -ne 'antigravity') { $targetApp.ProbeMethod = 'GET'; $targetApp.ProbeBody = '' }
+                $edited = Show-AppProfileDialog $targetApp
+                if ($null -ne $edited) {
+                    $script:managedApps = @(foreach ($a in $script:managedApps) { if ($a.Id -ceq $id) { $edited } else { $a } })
                     Save-ManagedApps $script:managedApps
                     Run-FullHealthCheck
                 }
@@ -3192,6 +3353,23 @@ $executePlanBtn.Add_Click({ Invoke-UiQuickFix })
 $planLinkBtn.Add_Click({ Run-ReadOnlyPlanPreview })
 $refreshPlanBtn.Add_Click({ Run-ReadOnlyPlanPreview })
 $refreshRoutesBtn.Add_Click({ [void](Refresh-AppCards) })
+$closeAppConnsBtn.Add_Click({
+    if ($null -eq $script:routeState) { Run-FullHealthCheck; return }
+    Set-Busy $true
+    Set-HeroVisual 'Busy' '正在精准清理守护软件旧连接...' '不更换节点，也不打断浏览器等其他软件连接'
+    try {
+        $enabledApps = @($script:managedApps | Where-Object { $_.Enabled })
+        $msg = Set-Route $script:routeState $script:routeState.Current $false $enabledApps
+        [void](Refresh-AppCards)
+        Set-HeroVisual 'Ok' '已精准清理守护软件旧连接' $msg
+        $logConsole.Text = "[精准清连] $msg"
+    }
+    catch {
+        Set-HeroVisual 'Err' '清理旧连接失败' $_.Exception.Message
+        $logConsole.Text = $_.Exception.Message
+    }
+    finally { Set-Busy $false }
+})
 
 $favNodeBtn.Add_Click({
     if ($null -eq $script:routeState -or [string]::IsNullOrWhiteSpace($script:routeState.Current)) { return }
@@ -3204,6 +3382,7 @@ $nodeFilterBox.Add_TextChanged({
 })
 $filterFavCheck.Add_Click({ Refresh-NodeComboView })
 $filterAliveCheck.Add_Click({ Refresh-NodeComboView })
+$sortFastCheck.Add_Click({ Refresh-NodeComboView })
 
 $watchdogTimer = [Windows.Threading.DispatcherTimer]::new()
 $watchdogTimer.Interval = [TimeSpan]::FromSeconds(60)
