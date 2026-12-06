@@ -162,5 +162,48 @@ Run-Test 'Route evidence summary collapses duplicate host/rule entries with coun
     Assert-True ($sum.Rows[0].HostDisplay -match '×2') 'HostDisplay should show ×2 count'
 }
 
+Run-Test 'Latency badge maps speed tiers (Emerald <200, Amber <=450, Coral >450/timeout, Idle untested)' {
+    Assert-Equal (Get-LatencyBadgePresentation 120).Tone 'Emerald' '<200ms should be Emerald'
+    Assert-Equal (Get-LatencyBadgePresentation 310).Tone 'Amber' '200-450ms should be Amber'
+    Assert-Equal (Get-LatencyBadgePresentation 620).Tone 'Coral' '>450ms should be Coral'
+    Assert-Equal (Get-LatencyBadgePresentation -1).Text '超时' 'Negative delay should read 超时'
+    Assert-Equal (Get-LatencyBadgePresentation $null).Tone 'Idle' 'Null delay should be Idle'
+}
+
+Run-Test 'Filtered route nodes pins favorites first and filters by keyword/favorite/alive' {
+    $items = @(
+        [PSCustomObject]@{ Name = 'JP-01'; Label = 'JP-01'; Rank = 2; DelayMs = 180; SortDelay = 180; ReconnectOnly = $false }
+        [PSCustomObject]@{ Name = 'SG-VIP'; Label = 'SG-VIP'; Rank = 2; DelayMs = 240; SortDelay = 240; ReconnectOnly = $false }
+        [PSCustomObject]@{ Name = 'US-Dead'; Label = 'US-Dead'; Rank = 2; DelayMs = -1; SortDelay = 999999; ReconnectOnly = $false }
+    )
+    $all = Get-FilteredRouteNodes $items @('SG-VIP')
+    Assert-Equal $all[0].Name 'SG-VIP' 'Favorited node must sort to top'
+    Assert-Equal $all[0].StarGlyph '★' 'Favorited node must show star glyph'
+
+    $alive = Get-FilteredRouteNodes $items @() '' -OnlyAlive
+    Assert-Equal $alive.Count 2 'OnlyAlive should exclude dead node'
+
+    $favOnly = Get-FilteredRouteNodes $items @('SG-VIP') '' -OnlyFavorites
+    Assert-Equal $favOnly.Count 1 'OnlyFavorites should return only favorited nodes'
+
+    $kw = Get-FilteredRouteNodes $items @('SG-VIP') 'jp'
+    Assert-Equal $kw.Count 1 'Case-insensitive keyword filter should match JP-01'
+    Assert-Equal $kw[0].Name 'JP-01' 'Keyword match should be JP-01'
+}
+
+Run-Test 'Toggle-FavoriteNode persists and removes node cleanly in temp file' {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fav-" + [Guid]::NewGuid().ToString('N') + '.json')
+    try {
+        $afterAdd = @(Toggle-FavoriteNode 'JP-01' $tmp)
+        Assert-Equal $afterAdd.Length 1 'First toggle should add node'
+        $loaded = @(Load-FavoriteNodes $tmp)
+        Assert-Equal $loaded[0] 'JP-01' 'Loaded favorite should match saved'
+        $afterRemove = @(Toggle-FavoriteNode 'JP-01' $tmp)
+        Assert-Equal $afterRemove.Length 0 'Second toggle should remove node'
+    } finally {
+        if (Test-Path $tmp) { Remove-Item $tmp -Force }
+    }
+}
+
 Write-Host "$script:passed passed, $script:failed failed."
 if ($script:failed -gt 0) { exit 1 }

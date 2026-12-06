@@ -18,6 +18,7 @@ $ErrorActionPreference = 'Stop'
 $defaultGroupName = '良心云'
 $clashConfig = Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml'
 $appsFile = Join-Path $PSScriptRoot 'apps.json'
+$favoritesFile = Join-Path $PSScriptRoot 'favorites.json'
 $iconFile = Join-Path $PSScriptRoot 'app.ico'
 $preferredNodes = @('🇸🇬新加坡专线03|BGP|流媒体', '🇯🇵日本专线03|BGP|流媒体')
 $script:wpfWindow = $null
@@ -751,6 +752,14 @@ function Get-RouteState([string]$RequestedGroup = '', $DelayMap = $null) {
         if ($null -ne $DelayMap) {
             if ($DelayMap.PSObject.Properties[$name]) { $delayMs = [int]$DelayMap.$name }
             else { $delayMs = -1 }
+        } elseif ($entry.PSObject.Properties['history'] -and $entry.history) {
+            $hist = @($entry.history)
+            if ($hist.Count -gt 0) {
+                $lastHist = $hist[$hist.Count - 1]
+                if ($lastHist -and $lastHist.PSObject.Properties['delay'] -and [int]$lastHist.delay -gt 0) {
+                    $delayMs = [int]$lastHist.delay
+                }
+            }
         }
         $sortDelay = if ($null -eq $delayMs) { 99999 } elseif ($delayMs -le 0) { 999999 } else { $delayMs }
         $nodeObj = [PSCustomObject]@{
@@ -1569,6 +1578,90 @@ function Format-RedactedDiagnosticReport($RouteState, $Diagnostic, $Plan, $Route
     return ($raw -replace '(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}', '$1.*.*')
 }
 
+function Load-FavoriteNodes([string]$Path = $favoritesFile) {
+    if (-not (Test-Path -LiteralPath $Path)) { return ,([string[]]@()) }
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($raw)) { return ,([string[]]@()) }
+        $parsed = $raw | ConvertFrom-Json
+        $clean = [string[]]@($parsed | Where-Object { $_ -is [string] -and -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+        return ,$clean
+    } catch { return ,([string[]]@()) }
+}
+
+function Save-FavoriteNodes($Names, [string]$Path = $favoritesFile) {
+    $clean = [string[]]@($Names | Where-Object { $_ -is [string] -and -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    $json = if ($clean.Length -eq 0) {
+        '[]'
+    } elseif ($clean.Length -eq 1) {
+        '[' + (ConvertTo-Json -InputObject $clean[0] -Compress) + ']'
+    } else {
+        ConvertTo-Json -InputObject $clean -Depth 2
+    }
+    [IO.File]::WriteAllText($Path, $json, [Text.UTF8Encoding]::new($false))
+    return ,$clean
+}
+
+function Toggle-FavoriteNode([string]$NodeName, [string]$Path = $favoritesFile) {
+    $cur = Load-FavoriteNodes $Path
+    if ([string]::IsNullOrWhiteSpace($NodeName)) { return ,$cur }
+    $next = if ($NodeName -cin $cur) {
+        [string[]]@($cur | Where-Object { $_ -cne $NodeName })
+    } else {
+        [string[]](@($NodeName) + $cur)
+    }
+    [void](Save-FavoriteNodes $next $Path)
+    return ,$next
+}
+
+function Get-LatencyBadgePresentation($DelayMs) {
+    if ($null -eq $DelayMs) {
+        return [PSCustomObject]@{ Tone = 'Idle'; Text = '未测' }
+    }
+    $val = [int]$DelayMs
+    if ($val -le 0) {
+        return [PSCustomObject]@{ Tone = 'Coral'; Text = '超时' }
+    }
+    if ($val -lt 200) {
+        return [PSCustomObject]@{ Tone = 'Emerald'; Text = "$val ms" }
+    }
+    if ($val -le 450) {
+        return [PSCustomObject]@{ Tone = 'Amber'; Text = "$val ms" }
+    }
+    return [PSCustomObject]@{ Tone = 'Coral'; Text = "$val ms" }
+}
+
+function Get-FilteredRouteNodes($Items, [string[]]$Favorites = @(), [string]$FilterText = '', [switch]$OnlyFavorites, [switch]$OnlyAlive) {
+    $kw = if ($FilterText) { $FilterText.Trim() } else { '' }
+    $favSet = @($Favorites)
+    $enriched = @(
+        foreach ($item in @($Items)) {
+            $isFav = $item.Name -cin $favSet
+            $lat = Get-LatencyBadgePresentation $item.DelayMs
+            if ($OnlyFavorites -and -not $isFav) { continue }
+            if ($OnlyAlive -and ($null -eq $item.DelayMs -or [int]$item.DelayMs -le 0)) { continue }
+            if ($kw -and ($item.Name.IndexOf($kw, [StringComparison]::OrdinalIgnoreCase) -lt 0)) { continue }
+            $favOrder = if ($isFav) { 0 } else { 1 }
+            $obj = [PSCustomObject]@{
+                Name          = $item.Name
+                Label         = $item.Label
+                Rank          = $item.Rank
+                DelayMs       = $item.DelayMs
+                SortDelay     = $item.SortDelay
+                ReconnectOnly = $item.ReconnectOnly
+                IsFavorite    = $isFav
+                FavOrder      = $favOrder
+                StarGlyph     = if ($isFav) { '★' } else { '' }
+                LatencyTone   = $lat.Tone
+                LatencyText   = $lat.Text
+            }
+            $obj | Add-Member -MemberType ScriptMethod -Name ToString -Value { $this.Name } -Force
+            $obj
+        }
+    )
+    return ,@($enriched | Sort-Object FavOrder, Rank, SortDelay, Name)
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 # ======================== 命令行模式入口 ========================
@@ -1939,6 +2032,33 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
             </Setter>
         </Style>
 
+        <!-- Dark Filter Chip Toggle (Zero harsh white checkboxes!) -->
+        <Style x:Key="FilterChipCheck" TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#94A3B8"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <Border x:Name="bd" Background="#0D1420" BorderBrush="#1F2D42" BorderThickness="1" CornerRadius="6" Padding="8,3">
+                            <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#364B6B"/>
+                                <Setter Property="Foreground" Value="#E2E8F0"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#0E253A"/>
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#2563EB"/>
+                                <Setter Property="Foreground" Value="#7DD3FC"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- Compact Pill Toggle Switch -->
         <Style x:Key="PillToggle" TargetType="CheckBox">
             <Setter Property="Cursor" Value="Hand"/>
@@ -2022,8 +2142,10 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                                     </ControlTemplate>
                                 </ToggleButton.Template>
                             </ToggleButton>
-                            <ContentPresenter IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}"
-                                              Margin="11,0,28,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                            <ContentPresenter IsHitTestVisible="False"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              Margin="11,0,28,0" VerticalAlignment="Center" HorizontalAlignment="Stretch"/>
                             <Popup Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
                                 <Border Background="#111824" BorderBrush="#2C3D57" BorderThickness="1" CornerRadius="10" Margin="0,4,0,0"
                                         MinWidth="{TemplateBinding ActualWidth}" MaxHeight="310" Padding="4">
@@ -2112,21 +2234,62 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                 </Grid>
             </Border>
 
-            <!-- 3. ROUTE CONTROL BAR -->
+            <!-- 3. ROUTE CONTROL BAR (Favorites + Color-Tiered Latency + Live Filter) -->
             <Border Background="#101722" BorderBrush="#1D293D" BorderThickness="1" CornerRadius="10" Padding="11,8" Margin="0,0,0,13">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text="当前线路" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" Margin="2,0,9,0"/>
-                    <ComboBox x:Name="NodesCombo" Grid.Column="1" Style="{StaticResource DarkCombo}" Height="31" Margin="0,0,8,0"
-                              ToolTip="直接选择任意节点即可立即切换并自动重连"/>
-                    <Button x:Name="SpeedBtn" Grid.Column="2" Content="测速排序" Style="{StaticResource BtnPill}" Height="31" Margin="0,0,6,0" ToolTip="并发测出全部手动组节点延迟并排序"/>
-                    <Button x:Name="ReconnectBtn" Grid.Column="3" Content="刷新重连" Style="{StaticResource BtnPill}" Height="31" ToolTip="不换节点，仅清理旧连接并刷新 DNS"/>
-                </Grid>
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="当前线路" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" Margin="2,0,9,0"/>
+                        <ComboBox x:Name="NodesCombo" Grid.Column="1" Style="{StaticResource DarkCombo}" Height="31" Margin="0,0,6,0"
+                                  HorizontalContentAlignment="Stretch"
+                                  ToolTip="直接选择任意节点即可立即切换并自动重连（已接入 Clash 延迟缓存与收藏置顶）">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid HorizontalAlignment="Stretch">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding StarGlyph}" FontSize="11.5" Foreground="#FBBF24" VerticalAlignment="Center" Margin="0,0,5,0" Visibility="{Binding StarVis}"/>
+                                        <TextBlock Grid.Column="1" Text="{Binding Name}" FontSize="12" Foreground="#E2E8F0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                                        <Border Grid.Column="2" Background="{Binding LatBg}" BorderBrush="{Binding LatBd}" BorderThickness="1" CornerRadius="4" Padding="5,1" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding LatencyText}" FontSize="10.5" Foreground="{Binding LatFg}" FontFamily="Consolas, Microsoft YaHei UI"/>
+                                        </Border>
+                                    </Grid>
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
+                        <Button x:Name="FavNodeBtn" Grid.Column="2" Content="☆" Style="{StaticResource BtnPill}" Width="31" Height="31" Padding="0" Margin="0,0,6,0"
+                                FontSize="13.5" ToolTip="收藏 / 取消置顶当前节点（收藏节点自动排在列表顶部）"/>
+                        <Button x:Name="SpeedBtn" Grid.Column="3" Content="测速排序" Style="{StaticResource BtnPill}" Height="31" Margin="0,0,6,0" ToolTip="并发测出全部手动组节点延迟并排序"/>
+                        <Button x:Name="ReconnectBtn" Grid.Column="4" Content="刷新重连" Style="{StaticResource BtnPill}" Height="31" ToolTip="不换节点，仅清理旧连接并刷新 DNS"/>
+                    </Grid>
+                    <!-- Whisper-quiet inline node filter strip -->
+                    <Grid Margin="0,7,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Background="#0A0F18" BorderBrush="#1C273A" BorderThickness="1" CornerRadius="6" Padding="8,2" Margin="0,0,6,0">
+                            <Grid>
+                                <TextBlock x:Name="NodeFilterHint" Text="快筛节点（如 日本 / 新加坡 / BGP / 专线）" FontSize="11" Foreground="#475569" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                                <TextBox x:Name="NodeFilterBox" Background="Transparent" BorderThickness="0" Foreground="#E2E8F0" CaretBrush="#38BDF8" FontSize="11.5" VerticalAlignment="Center"/>
+                            </Grid>
+                        </Border>
+                        <CheckBox x:Name="FilterFavCheck" Grid.Column="1" Content="★ 仅收藏" Style="{StaticResource FilterChipCheck}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <CheckBox x:Name="FilterAliveCheck" Grid.Column="2" Content="● 仅可用" Style="{StaticResource FilterChipCheck}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <TextBlock x:Name="NodeCountLabel" Grid.Column="3" Text="" FontSize="11" Foreground="#64748B" FontFamily="Consolas, Microsoft YaHei UI" VerticalAlignment="Center"/>
+                    </Grid>
+                </StackPanel>
             </Border>
 
             <!-- 4. GUARDED APPS HEADER -->
@@ -2346,8 +2509,10 @@ function Get-AppIconImage($App, [string]$LiveExePath = '') {
                             <TextBlock Text="策略组:" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" Margin="0,0,6,0"/>
                             <ComboBox x:Name="GroupCombo" Grid.Column="1" Style="{StaticResource DarkCombo}" Height="28" Margin="0,0,8,0"/>
                             <Button x:Name="ModeBtn" Grid.Column="2" Content="切为全局" Style="{StaticResource BtnPill}" Padding="10,4" Margin="0,0,10,0"/>
-                            <CheckBox x:Name="CleanAllCheck" Grid.Column="3" Content="清全组连接" IsChecked="True" Foreground="#94A3B8" FontSize="12" VerticalAlignment="Center"
-                                      ToolTip="勾选：清理整个策略组旧连接；取消：仅清理已确认归属的守护软件连接"/>
+                            <CheckBox x:Name="CleanAllCheck" Grid.Column="3" Content="清全组连接" Style="{StaticResource FilterChipCheck}" IsChecked="True" VerticalAlignment="Center" HorizontalAlignment="Left"
+                                      ToolTip="开启：清理整个策略组旧连接；关闭：仅清理已确认归属的守护软件连接"/>
+                            <CheckBox x:Name="WatchdogCheck" Grid.Column="3" Content="60s 巡检" Style="{StaticResource FilterChipCheck}" IsChecked="False" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,8,0"
+                                      ToolTip="开启后每 60 秒自动静默体检一次，仅在异常时提醒"/>
                             <Button x:Name="DnsBtn" Grid.Column="4" Content="清 DNS" Style="{StaticResource BtnPill}" Padding="9,4" Margin="0,0,6,0"/>
                             <Button x:Name="CopyBtn" Grid.Column="5" Content="复制报告" Style="{StaticResource BtnPill}" Padding="9,4" ToolTip="快捷键 Ctrl+Shift+C（自动脱敏 IP）"/>
                         </Grid>
@@ -2390,6 +2555,12 @@ $planDot           = $window.FindName('PlanDot')
 $planStripText     = $window.FindName('PlanStripText')
 $openPlanTabBtn    = $window.FindName('OpenPlanTabBtn')
 $nodesCombo        = $window.FindName('NodesCombo')
+$favNodeBtn        = $window.FindName('FavNodeBtn')
+$nodeFilterBox     = $window.FindName('NodeFilterBox')
+$nodeFilterHint    = $window.FindName('NodeFilterHint')
+$filterFavCheck    = $window.FindName('FilterFavCheck')
+$filterAliveCheck  = $window.FindName('FilterAliveCheck')
+$nodeCountLabel    = $window.FindName('NodeCountLabel')
 $speedBtn          = $window.FindName('SpeedBtn')
 $reconnectBtn      = $window.FindName('ReconnectBtn')
 $scanBtn           = $window.FindName('ScanBtn')
@@ -2420,6 +2591,7 @@ $executePlanBtn    = $window.FindName('ExecutePlanBtn')
 $groupCombo        = $window.FindName('GroupCombo')
 $modeBtn           = $window.FindName('ModeBtn')
 $cleanAllCheck     = $window.FindName('CleanAllCheck')
+$watchdogCheck     = $window.FindName('WatchdogCheck')
 $dnsBtn            = $window.FindName('DnsBtn')
 $copyBtn           = $window.FindName('CopyBtn')
 $logConsole        = $window.FindName('LogConsole')
@@ -2450,6 +2622,7 @@ $avatarPalette = @('#182E4A', '#173236', '#25245C', '#331A30', '#1B2433')
 
 $script:routeState = $null
 $script:managedApps = @(Load-ManagedApps)
+$script:favoriteNodes = Load-FavoriteNodes
 $script:probeByApp = @{}
 $script:lastDiag = $null
 $script:lastPlan = $null
@@ -2706,6 +2879,53 @@ function Refresh-AppCards {
     }
 }
 
+function Refresh-NodeComboView {
+    if ($null -eq $script:routeState) { return }
+    $wasUpdating = $script:updatingUi
+    $script:updatingUi = $true
+    try {
+        $filtered = Get-FilteredRouteNodes $script:routeState.Items $script:favoriteNodes $nodeFilterBox.Text `
+            -OnlyFavorites:([bool]$filterFavCheck.IsChecked) -OnlyAlive:([bool]$filterAliveCheck.IsChecked)
+        $viewItems = [Collections.ObjectModel.ObservableCollection[object]]::new()
+        $selectedObj = $null
+        foreach ($n in $filtered) {
+            $lb = Get-ToneBrushes $n.LatencyTone
+            $vm = [PSCustomObject]@{
+                Name          = $n.Name
+                Label         = $n.Label
+                Rank          = $n.Rank
+                DelayMs       = $n.DelayMs
+                SortDelay     = $n.SortDelay
+                ReconnectOnly = $n.ReconnectOnly
+                IsFavorite    = $n.IsFavorite
+                StarGlyph     = $n.StarGlyph
+                StarVis       = if ($n.IsFavorite) { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed }
+                LatencyText   = $n.LatencyText
+                LatBg         = $lb.Bg
+                LatBd         = $lb.Bd
+                LatFg         = $lb.Fg
+            }
+            $vm | Add-Member -MemberType ScriptMethod -Name ToString -Value { $this.Name } -Force
+            [void]$viewItems.Add($vm)
+            if ($n.Name -ceq $script:routeState.Current) { $selectedObj = $vm }
+        }
+        $nodesCombo.ItemsSource = $viewItems
+        if ($null -ne $selectedObj) {
+            $nodesCombo.SelectedItem = $selectedObj
+        } elseif ($viewItems.Count -gt 0) {
+            $nodesCombo.SelectedIndex = -1
+        }
+        $totalCnt = @($script:routeState.Items).Count
+        $nodeCountLabel.Text = "$($viewItems.Count)/$totalCnt"
+        $isCurFav = $script:routeState.Current -cin $script:favoriteNodes
+        $favNodeBtn.Content = if ($isCurFav) { '★' } else { '☆' }
+        $favNodeBtn.Foreground = if ($isCurFav) { $bAmber } else { $bSubtle }
+    }
+    finally {
+        $script:updatingUi = $wasUpdating
+    }
+}
+
 function Apply-RouteState($State) {
     $script:updatingUi = $true
     try {
@@ -2713,11 +2933,7 @@ function Apply-RouteState($State) {
         $groupCombo.ItemsSource = @($State.Selectors)
         $groupCombo.SelectedItem = $State.Group
         $modeBtn.Content = if ($State.Mode -eq 'rule') { '切为全局' } else { '切为规则' }
-
-        $nodesCombo.ItemsSource = @($State.Items)
-        foreach ($item in $State.Items) {
-            if ($item.Name -ceq $State.Current) { $nodesCombo.SelectedItem = $item; break }
-        }
+        Refresh-NodeComboView
     }
     finally {
         $script:updatingUi = $false
@@ -2976,6 +3192,28 @@ $executePlanBtn.Add_Click({ Invoke-UiQuickFix })
 $planLinkBtn.Add_Click({ Run-ReadOnlyPlanPreview })
 $refreshPlanBtn.Add_Click({ Run-ReadOnlyPlanPreview })
 $refreshRoutesBtn.Add_Click({ [void](Refresh-AppCards) })
+
+$favNodeBtn.Add_Click({
+    if ($null -eq $script:routeState -or [string]::IsNullOrWhiteSpace($script:routeState.Current)) { return }
+    $script:favoriteNodes = Toggle-FavoriteNode $script:routeState.Current
+    Refresh-NodeComboView
+})
+$nodeFilterBox.Add_TextChanged({
+    $nodeFilterHint.Visibility = if ([string]::IsNullOrEmpty($nodeFilterBox.Text)) { [Windows.Visibility]::Visible } else { [Windows.Visibility]::Collapsed }
+    Refresh-NodeComboView
+})
+$filterFavCheck.Add_Click({ Refresh-NodeComboView })
+$filterAliveCheck.Add_Click({ Refresh-NodeComboView })
+
+$watchdogTimer = [Windows.Threading.DispatcherTimer]::new()
+$watchdogTimer.Interval = [TimeSpan]::FromSeconds(60)
+$watchdogTimer.Add_Tick({
+    if ($checkBtn.IsEnabled) { Run-FullHealthCheck }
+})
+$watchdogCheck.Add_Click({
+    if ($watchdogCheck.IsChecked) { $watchdogTimer.Start() } else { $watchdogTimer.Stop() }
+})
+$window.Add_Closed({ $watchdogTimer.Stop() })
 
 # Instant Switch when user picks a node in ComboBox
 $nodesCombo.Add_SelectionChanged({

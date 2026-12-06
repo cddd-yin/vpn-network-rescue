@@ -1,5 +1,6 @@
 # Local logs & temporary files
 .logs/
+favorites.json
 *.log
 *.tmp
 *.bak
