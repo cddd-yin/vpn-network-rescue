@@ -111,6 +111,15 @@ Check 'A broad install folder does not give an unrelated executable ownership' {
     Equal 1 $result.ProxyConns
     Equal $helper.id ($result.ConnectionIds -join ',')
 }
+Check 'Apps configured with only a name produce a name hint even with a reported executable' {
+    $nameOnlyApp = $app.PSObject.Copy()
+    $nameOnlyApp.PathPrefixes = @()
+    $snapshot.Conns = @((Flow 21 '198.18.0.1' 56102 'tcp' @('Old node', 'AI group') 'ai.exe' 'C:\OtherApp\ai.exe'))
+    $result = Get-AppLiveRecognition $nameOnlyApp $snapshot $state
+    Equal 0 $result.ProxyConns
+    Equal 'ProcessHint' $result.RouteEvidence[0].Evidence
+    Equal 0 @($result.ConnectionIds).Count
+}
 Check 'A process name without its registered path is only a clue' {
     $nameOnly = Flow 14 '198.18.0.1' 56100 'tcp' @('Old node', 'AI group') 'ai.exe'
     $result = Recognize @($nameOnly)

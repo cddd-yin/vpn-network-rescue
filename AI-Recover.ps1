@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Window', 'Status', 'Routes', 'Diagnose', 'Speedtest', 'Switch', 'AutoSwitch', 'QuickFix', 'ListApps', 'ScanApps', 'ImportApp', 'RemoveApp', 'InstallShortcut', 'RenderPreview')]
+    [ValidateSet('Window', 'Status', 'Routes', 'Diagnose', 'Plan', 'Speedtest', 'Switch', 'AutoSwitch', 'QuickFix', 'ListApps', 'ScanApps', 'ImportApp', 'RemoveApp', 'InstallShortcut', 'RenderPreview')]
     [string]$Mode = 'Window',
     [string]$Group = '',
     [string]$Node = '',
@@ -285,7 +285,7 @@ function Test-ProcessMatchesApp($ProcInfo, $App, [switch]$RequireRegisteredPath)
             }
         }
     }
-    if ($RequireRegisteredPath -and @($App.PathPrefixes | Where-Object { $_ }).Count) { return $false }
+    if ($RequireRegisteredPath) { return $false }
     foreach ($pn in $App.ProcessNames) {
         if ($pn -in @('node', 'python', 'powershell', 'pwsh', 'cmd', 'conhost', 'language_server', 'language_server_windows_x64')) { continue }
         if ($ProcInfo.Name -ieq $pn) { return $true }
@@ -358,9 +358,10 @@ function Get-AppConnectionEvidence($Metadata, $Snapshot, $App) {
     }
 
     if ($socketOwner -or $clashOwner) {
+        $hasRegisteredPath = @($App.PathPrefixes | Where-Object { $_ }).Count -gt 0
         foreach ($process in @($socketOwner, $clashOwner)) {
             if (!$process) { continue }
-            if (!(Test-ProcessMatchesApp $process $App -RequireRegisteredPath:([bool]$process.Path))) { return }
+            if (!(Test-ProcessMatchesApp $process $App -RequireRegisteredPath:($hasRegisteredPath -and [bool]$process.Path))) { return }
         }
         if ($socketOwner -and (Test-ProcessMatchesApp $socketOwner $App -RequireRegisteredPath)) {
             return 'SocketOwner'
@@ -925,7 +926,14 @@ function Test-SingleEndpoint($Client, [string]$AppId, [string]$Name, [string]$Me
     }
 }
 
-function Get-ConnectionDiagnostic($State, $AppsToTest = $null, [string]$ExtraUrl = '', [switch]$IncludeTrace) {
+function Test-PreviewProbe($App) {
+    if ($App.ProbeMethod -in 'GET', 'HEAD') { return $true }
+    return ($App.ProbeMethod -eq 'POST' -and
+        $App.ProbeUrl -ceq 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist' -and
+        ([string]$App.ProbeBody).Trim() -ceq '{}')
+}
+
+function Get-ConnectionDiagnostic($State, $AppsToTest = $null, [string]$ExtraUrl = '', [switch]$IncludeTrace, [switch]$PreviewOnly) {
     if ($null -eq $AppsToTest) {
         $AppsToTest = @(Load-ManagedApps -ReadOnly | Where-Object Enabled)
     }
@@ -951,6 +959,14 @@ function Get-ConnectionDiagnostic($State, $AppsToTest = $null, [string]$ExtraUrl
     $trace = $null
     try {
         foreach ($app in $AppsToTest) {
+            if ($PreviewOnly -and !(Test-PreviewProbe $app)) {
+                $results += [PSCustomObject]@{
+                    AppId = $app.Id; Name = $app.Name; Url = $app.ProbeUrl
+                    Result = 'SkippedMethod'; HttpStatus = $null; ElapsedMs = 0
+                    Badge = '预览未执行'; Summary = '该检测方法需要显式操作'
+                }
+                continue
+            }
             $cacheKey = "$($app.ProbeMethod)|$($app.ProbeUrl)|$($app.ProbeBody)"
             if ($urlCache.ContainsKey($cacheKey)) {
                 $cached = $urlCache[$cacheKey]
@@ -988,6 +1004,7 @@ function Get-ConnectionDiagnostic($State, $AppsToTest = $null, [string]$ExtraUrl
         elseif ('ProxyUnavailable' -in $statuses) { 'ProxyIssue' }
         elseif ($statuses | Where-Object { $_ -in 'RegionBlocked', 'Timeout', 'ConnectionFailed' }) { 'RouteIssue' }
         elseif ($statuses | Where-Object { $_ -in 'RateLimited', 'ServiceUnavailable', 'HttpError' }) { 'ServiceIssue' }
+        elseif ('SkippedMethod' -in $statuses) { 'PartialProbe' }
         elseif ('AuthenticationRequired' -in $statuses) { 'EndpointReachable' }
         else { 'Reachable' }
     $maxMs = if ($results.Count -gt 0) { ($results | Measure-Object -Property ElapsedMs -Maximum).Maximum } else { 0 }
@@ -997,6 +1014,7 @@ function Get-ConnectionDiagnostic($State, $AppsToTest = $null, [string]$ExtraUrl
         'ProxyIssue'        { '代理请求收到认证要求，请检查 Clash 或上游代理设置。' }
         'RouteIssue'        { '检测到地区响应、超时或连接失败，适合试线。' }
         'ServiceIssue'      { '端点返回 HTTP 异常，请结合具体状态检查服务。' }
+        'PartialProbe'      { '部分自定义检测需要显式操作。修复决策将在完整探测后更新。' }
         'EndpointReachable' { '匿名探测已到达端点，账号权限和模型需在软件内验证。' }
         'Reachable'         { '已收到所有匿名探测端点的成功响应。' }
     }
@@ -1160,11 +1178,52 @@ function Invoke-AutoSelectBest($State, $AppsToTest, [bool]$CleanAll = $true, [sc
     }
 }
 
+function Test-SystemProxyNeedsEnable($State) {
+    return ($State.Port -ge 1 -and $State.Port -le 65535 -and !$State.SysProxyEnabled -and !$State.TunEnabled)
+}
+
+function Get-QuickFixPlan($State, $Diagnostic, [bool]$CleanAll = $true) {
+    $action = 'DiagnosticsOnly'
+    $advice = $Diagnostic.Advice
+    if ($Diagnostic.NeedsRouteRepair -or
+        ($Diagnostic.AllOk -and $Diagnostic.Status -eq 'Reachable' -and $Diagnostic.MaxElapsedMs -gt 1100)) {
+        $action = 'TestCandidates'
+    } elseif ($Diagnostic.AllOk) {
+        if ($State.Items | Where-Object Name -CEQ $State.Current | Select-Object -First 1) {
+            $action = 'RefreshCurrent'
+        } else {
+            $advice = '当前组没有可刷新的已识别节点。'
+        }
+    }
+
+    $scope = if ($action -eq 'DiagnosticsOnly') { 'None' }
+        elseif ($CleanAll) { 'Group' }
+        else { 'OwnedAppsInGroup' }
+    [PSCustomObject]@{
+        Action            = $action
+        ConnectionScope   = $scope
+        EnableSystemProxy = Test-SystemProxyNeedsEnable $State
+        FlushDns          = $action -ne 'DiagnosticsOnly'
+        Mode              = $State.Mode
+        Group             = $State.Group
+        Current           = $State.Current
+        Advice            = $advice
+        Diagnostic        = $Diagnostic
+    }
+}
+
+function Get-QuickFixPreview([string]$RequestedGroup = '', $AppsToTest = $null, [bool]$CleanAll = $true) {
+    $state = Get-RouteState $RequestedGroup
+    if ($null -eq $AppsToTest) { $AppsToTest = @(Load-ManagedApps -ReadOnly | Where-Object Enabled) }
+    $diag = Get-ConnectionDiagnostic $state $AppsToTest -PreviewOnly
+    Get-QuickFixPlan $state $diag $CleanAll
+}
+
 function Invoke-SmartQuickFix([string]$RequestedGroup = '', $AppsToTest = $null, [bool]$CleanAll = $true, [scriptblock]$OnProgress = $null) {
     if ($OnProgress) { & $OnProgress '正在检查本地代理开关与 Clash 状态...' }
     $state = Get-RouteState $RequestedGroup
     $fixedProxy = $false
-    if ($state.Port -ge 1 -and $state.Port -le 65535 -and !$state.SysProxyEnabled -and !$state.TunEnabled) {
+    if (Test-SystemProxyNeedsEnable $state) {
         Enable-WindowsSystemProxy $state.Port
         $fixedProxy = $true
         $state = Get-RouteState $RequestedGroup
@@ -1174,22 +1233,22 @@ function Invoke-SmartQuickFix([string]$RequestedGroup = '', $AppsToTest = $null,
     if ($OnProgress) { & $OnProgress "正在检测当前节点「$($state.Current)」..." }
     $curDiag = Get-ConnectionDiagnostic $state $AppsToTest '' -IncludeTrace
     $prefix = if ($fixedProxy) { '已开启系统代理。' } else { '' }
-    $tryFasterRoute = $curDiag.Status -eq 'Reachable' -and $curDiag.MaxElapsedMs -gt 1100
+    $plan = Get-QuickFixPlan $state $curDiag $CleanAll
 
-    if (!$curDiag.AllOk -and !$curDiag.NeedsRouteRepair) {
+    if ($plan.Action -eq 'DiagnosticsOnly') {
         return [PSCustomObject]@{
             Action     = 'DiagnosticsOnly'
             Selected   = $state.Current
             TestedList = $null
             Diagnostic = $curDiag
             Headline   = '已完成诊断'
-            Subtitle   = "$prefix$($curDiag.Advice)"
+            Subtitle   = "$prefix$($plan.Advice)"
             Message    = "$prefix$($curDiag.Message)"
         }
     }
 
-    $null = & ipconfig.exe /flushdns 2>$null
-    if ($curDiag.AllOk -and !$tryFasterRoute) {
+    if ($plan.FlushDns) { $null = & ipconfig.exe /flushdns 2>$null }
+    if ($plan.Action -eq 'RefreshCurrent') {
         $cleanMsg = Set-Route $state $state.Current $CleanAll $AppsToTest -VerifiedSelection
         return [PSCustomObject]@{
             Action     = 'RefreshedCurrent'
@@ -1310,6 +1369,11 @@ if ($Mode -eq 'AutoSwitch') {
     $cleanAll = if ($PSBoundParameters.ContainsKey('CleanAllGroupConns')) { [bool]$CleanAllGroupConns } else { $true }
     $enabledApps = @(Load-ManagedApps | Where-Object { $_.Enabled })
     Invoke-AutoSelectBest (Get-RouteState $Group) $enabledApps $cleanAll | ConvertTo-Json -Depth 4
+    return
+}
+if ($Mode -eq 'Plan') {
+    $cleanAll = if ($PSBoundParameters.ContainsKey('CleanAllGroupConns')) { [bool]$CleanAllGroupConns } else { $true }
+    Get-QuickFixPreview $Group $null $cleanAll | ConvertTo-Json -Depth 6
     return
 }
 if ($Mode -eq 'QuickFix') {

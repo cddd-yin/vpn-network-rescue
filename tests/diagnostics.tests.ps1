@@ -154,6 +154,28 @@ Check 'Group speed test skips an automatic group after config reload' {
     Equal $true ($null -ne $failure)
     Equal $false $script:delayCalled
 }
+Check 'Repair preview does not send custom methods or a modified built-in request' {
+    $observed = [System.Collections.Generic.List[string]]::new()
+    function Test-SingleEndpoint($Client, $AppId, $Name, $Method, $Url, $JsonBody) {
+        $observed.Add($AppId)
+        [PSCustomObject]@{
+            AppId=$AppId; Name=$Name; Url=$Url; Result='HttpResponse'; HttpStatus=204; ElapsedMs=10
+            Badge='Test'; Summary='Test response'
+        }
+    }
+    $state = [PSCustomObject]@{ Mode='rule'; Group='test'; Current='sample'; Port=7897; SysProxyEnabled=$true; TunEnabled=$false }
+    $settings = @(
+        @{ Id='custom'; Name='Custom'; ProbeMethod='POST'; ProbeUrl='https://test.example/'; ProbeBody='{}' }
+        @{ Id='changed'; Name='Changed'; ProbeMethod='POST'; ProbeUrl='https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist'; ProbeBody='{"extra":true}' }
+        @{ Id='built-in'; Name='Built-in'; ProbeMethod='POST'; ProbeUrl='https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist'; ProbeBody='{}' }
+        @{ Id='get'; Name='Get'; ProbeMethod='GET'; ProbeUrl='https://test.example/'; ProbeBody='' }
+    )
+    $diagnosis = Get-ConnectionDiagnostic $state $settings -PreviewOnly
+    Equal 'built-in,get' ($observed -join ',')
+    Equal 'PartialProbe' $diagnosis.Status
+    Equal $false $diagnosis.AllOk
+    Equal 2 @($diagnosis.Results | Where-Object Result -EQ 'SkippedMethod').Count
+}
 Check 'No probe is never a successful diagnosis' {
     $state = [PSCustomObject]@{ Mode = 'rule'; Group = 'test'; Current = 'original'; Port = 7897; SysProxyEnabled = $true; TunEnabled = $false }
     $diag = Get-ConnectionDiagnostic $state @()
@@ -279,5 +301,51 @@ Check 'No eligible routes after a successful PUT restores the starting route' {
     Equal 'original' $script:active
 }
 
+Check 'Repair preview for anonymous HTTP 401 leaves the proxy, DNS and node untouched' {
+    Reset-RouteMock
+    function Enable-WindowsSystemProxy { throw 'Preview changed the system proxy' }
+    $plan = Get-QuickFixPreview '' $apps $false
+    Equal 'RefreshCurrent' $plan.Action
+    Equal 'OwnedAppsInGroup' $plan.ConnectionScope
+    Equal $true $plan.FlushDns
+    Equal $false $plan.EnableSystemProxy
+    Equal 0 $script:writes.Count
+    Equal 0 $script:dnsFlushes
+}
+Check 'A service error needs no DNS or connection work while proxy enablement is visible' {
+    Reset-RouteMock
+    $unswitched = $script:route.PSObject.Copy()
+    $unswitched.SysProxyEnabled = $false
+    $diagnostic = @{Status='ServiceIssue'; AllOk=$false; NeedsRouteRepair=$false}
+    $plan = Get-QuickFixPlan $unswitched $diagnostic $true
+    Equal 'DiagnosticsOnly' $plan.Action
+    Equal 'None' $plan.ConnectionScope
+    Equal $true $plan.EnableSystemProxy
+    Equal $false $plan.FlushDns
+}
+Check 'Route failure and slow successful endpoint can enter candidate testing' {
+    Reset-RouteMock
+    $routeFailure = @{Status='RouteIssue'; AllOk=$false; NeedsRouteRepair=$true}
+    $slow = @{Status='Reachable'; AllOk=$true; NeedsRouteRepair=$false; MaxElapsedMs=1101}
+    foreach ($diagnostic in @($routeFailure, $slow)) {
+        $plan = Get-QuickFixPlan $script:route $diagnostic $true
+        Equal 'TestCandidates' $plan.Action
+        Equal 'Group' $plan.ConnectionScope
+        Equal $true $plan.FlushDns
+    }
+}
+Check 'An invalid port or unavailable current item remains diagnostic only' {
+    Reset-RouteMock
+    $broken = $script:route.PSObject.Copy()
+    $broken.Port = 0
+    $broken.SysProxyEnabled = $false
+    $incomplete = @{Status='InvalidProxyPort'; AllOk=$false; NeedsRouteRepair=$false}
+    $plan = Get-QuickFixPlan $broken $incomplete $true
+    Equal 'DiagnosticsOnly' $plan.Action
+    Equal $false $plan.EnableSystemProxy
+    $missing = $script:route.PSObject.Copy()
+    $missing.Items = @()
+    Equal 'DiagnosticsOnly' (Get-QuickFixPlan $missing $script:diagnosis $true).Action
+}
 Write-Host "$script:passed passed, $($script:failures.Count) failed."
 if ($script:failures.Count) { exit 1 }

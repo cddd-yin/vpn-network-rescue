@@ -51,6 +51,10 @@ powershell -NoProfile -File .\AI-Recover.ps1 -Mode Speedtest
 
 [Gemini 界面交接](Gemini界面交接.md)
 
+### 修复前预览
+
+`powershell -NoProfile -File .\AI-Recover.ps1 -Mode Plan` 先诊断并返回本次预计动作，包括系统代理、DNS、是否试线以及清理范围。执行修复时会重新检查当前状态。
+
 ### 查看应用实际走过的线路
 
 `powershell -NoProfile -File .\AI-Recover.ps1 -Mode Routes` 读取当前的 Clash 连接快照。可加 `-AppId codex` 查看单个软件的命中规则、策略组和连接归属证据。只有域名线索时，保留为待核实。按软件清理只处理有进程归属证据、经过当前策略组的旧连接。 [Mihomo 连接字段](https://github.com/MetaCubeX/mihomo/blob/Meta/tunnel/statistic/tracker.go)

@@ -34,9 +34,13 @@ Google Cloud Code Assist 的 400、403 只有在结构化错误中带明确地�
 
 `powershell -NoProfile -File .\AI-Recover.ps1 -Mode Routes -AppId codex` 返回一次连接快照。省略 `-AppId` 可读取已配置的软件。使用 `ConnectionsAvailable` 区分空快照与读取异常。
 
-- `Apps[].Connections[].Evidence` 记录归属依据。`SocketOwner` 来自环回 TCP 的完整源端点和接入端点，`ClashProcess` 来自 Mihomo 记录的进程。`HostHint` 代表域名线索，`ProcessHint` 代表有同名进程但缺少已登记的安装路径。
+- `Apps[].Connections[].Evidence` 记录归属依据。`SocketOwner` 来自环回 TCP 的完整源端点和接入端点，`ClashProcess` 来自 Mihomo 记录的进程。`HostHint` 代表域名线索，`ProcessHint` 代表有同名进程但没有命中已登记的安装路径。
 - `Route` 支持 `SelectedGroup`、`OtherProxy`、`Direct` 和 `Unknown`。连接被识别为 `OtherProxy` 时，查看 `Chains` 可确定实际代理链。
 - `Host`、`Rule`、`RulePayload` 和 `Chains` 可用于连接详情。进程路径规则的 `RulePayload` 为空。读取结果取决于当时仍活跃的连接，软件空闲时允许列表为空。 [Mihomo 连接快照](https://github.com/MetaCubeX/mihomo/blob/Meta/hub/route/connections.go)
+
+## 修复预览
+
+`-Mode Plan` 返回一次基于当前快照的只读预览。可展示 `Action`（`DiagnosticsOnly`、`RefreshCurrent` 或 `TestCandidates`）、`EnableSystemProxy`、`FlushDns` 和 `ConnectionScope`（`None`、`Group` 或 `OwnedAppsInGroup`）。`Diagnostic` 提供作出规划时的状态。预览只发 GET、HEAD 和内置的匿名 Cloud Code Assist 查询。其他自定义方法显示为 `SkippedMethod`。用户确认后调用 `QuickFix`，由修复入口重新检查线路。
 
 ## 修复动作
 
